@@ -17,7 +17,7 @@ x-inventory-env: &inventory-env
   RESERVATION_TTL_SECONDS: ${RESERVATION_TTL_SECONDS:-120}
   INVENTORY_SAFETY_DEADLINE_SECONDS: ${INVENTORY_SAFETY_DEADLINE_SECONDS:-180}
   DB_POOL_MAX: ${INVENTORY_DB_POOL_MAX:-20}
-  MAX_CONCURRENT_RESERVES: ${MAX_CONCURRENT_RESERVES:-200}
+  MAX_CONCURRENT_RESERVES: ${MAX_CONCURRENT_RESERVES:-600}
 
 x-gateway-env: &gateway-env
   NODE_ENV: production
@@ -59,7 +59,7 @@ services:
       - pgdata:/var/lib/postgresql
       - ./deploy/postgres/init-databases.sh:/docker-entrypoint-initdb.d/01-init-databases.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_SUPERUSER} -d postgres"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_SUPERUSER} -d postgres"]
       interval: 5s
       timeout: 3s
       retries: 15
@@ -195,6 +195,8 @@ services:
     environment:
       <<: *inventory-env
       REPLICA_ID: inventory-2
+    ports:
+      - "127.0.0.1:3003:3001"
     depends_on:
       postgres:
         condition: service_healthy

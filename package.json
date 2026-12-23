@@ -19,6 +19,7 @@
     "up": "node scripts/start.mjs",
     "down": "docker compose down",
     "test:1:20x": "node scripts/run-test1-20x.mjs",
+    "test:burst500:20x": "node scripts/run-burst-500-20x.mjs",
     "clean": "pnpm -r clean"
   },
   "devDependencies": {

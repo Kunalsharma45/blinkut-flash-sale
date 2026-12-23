@@ -1,3 +1,5 @@
+import { Agent as HttpAgent, request as httpRequest } from 'node:http';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import {
   CORRELATION_ID_HEADER,
@@ -28,6 +30,66 @@ function getRawBufferBody(body: unknown): Buffer {
   return Buffer.alloc(0);
 }
 
+function sendUpstream(params: {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: Buffer;
+  timeoutMs: number;
+  httpAgent: HttpAgent;
+  httpsAgent: HttpsAgent;
+}): Promise<{ status: number; headers: Record<string, string | undefined>; body: Buffer }> {
+  const parsed = new URL(params.url);
+  const isHttps = parsed.protocol === 'https:';
+  const reqFn = isHttps ? httpsRequest : httpRequest;
+  const agent = isHttps ? params.httpsAgent : params.httpAgent;
+
+  const outHeaders: Record<string, string> = { ...params.headers };
+  if (params.body && params.body.length > 0) {
+    outHeaders['content-length'] = String(params.body.length);
+  }
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    const req = reqFn(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || (isHttps ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: params.method,
+        headers: outHeaders,
+        agent,
+        timeout: params.timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const respHeaders: Record<string, string | undefined> = {};
+          for (const [k, v] of Object.entries(res.headers)) {
+            respHeaders[k.toLowerCase()] = Array.isArray(v) ? v[0] : v;
+          }
+          resolvePromise({
+            status: res.statusCode ?? 502,
+            headers: respHeaders,
+            body: Buffer.concat(chunks),
+          });
+        });
+        res.on('error', rejectPromise);
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`upstream timeout after ${params.timeoutMs}ms`));
+    });
+    req.on('error', rejectPromise);
+
+    if (params.body && params.body.length > 0) {
+      req.write(params.body);
+    }
+    req.end();
+  });
+}
+
 /**
  * Minimal gateway (Fix #6): routing, JWT auth, exact raw-body preservation
  * (critical for webhook HMAC verification), and correlation_id propagation.
@@ -36,6 +98,15 @@ function getRawBufferBody(body: unknown): Buffer {
 export async function createGatewayApp(config: GatewayConfig): Promise<FastifyInstance> {
   const logger = createLogger({ service: 'gateway', level: config.logLevel });
   const app = Fastify({ logger: false, bodyLimit: 1_048_576 });
+
+  // Bounded keep-alive upstream pools prevent SYN-backlog drops under burst traffic.
+  const httpAgent = new HttpAgent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 128 });
+  const httpsAgent = new HttpsAgent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 128 });
+  app.addHook('onClose', (_instance, done) => {
+    httpAgent.destroy();
+    httpsAgent.destroy();
+    done();
+  });
 
   registerHttpLogging(app, logger, 'gateway');
 
@@ -104,28 +175,30 @@ export async function createGatewayApp(config: GatewayConfig): Promise<FastifyIn
     const rawBody = isBodyMethod ? getRawBufferBody(request.body) : undefined;
 
     try {
-      const upstream = await fetch(targetUrl, {
+      const upstream = await sendUpstream({
+        url: targetUrl,
         method: request.method,
         headers,
-        body: rawBody && rawBody.length > 0 ? new Uint8Array(rawBody) : undefined,
-        signal: AbortSignal.timeout(timeoutMs),
+        body: rawBody && rawBody.length > 0 ? rawBody : undefined,
+        timeoutMs,
+        httpAgent,
+        httpsAgent,
       });
 
-      const retryAfter = upstream.headers.get('retry-after');
+      const retryAfter = upstream.headers['retry-after'];
       if (retryAfter) {
         reply.header('retry-after', retryAfter);
       }
-      const replicaHeader = upstream.headers.get('x-inventory-replica');
+      const replicaHeader = upstream.headers['x-inventory-replica'];
       if (replicaHeader) {
         reply.header('x-inventory-replica', replicaHeader);
       }
-      const respContentType = upstream.headers.get('content-type');
+      const respContentType = upstream.headers['content-type'];
       if (respContentType) {
         reply.header('content-type', respContentType);
       }
 
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      await reply.code(upstream.status).send(buf);
+      await reply.code(upstream.status).send(upstream.body);
     } catch (err) {
       logger.warn(
         {

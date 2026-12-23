@@ -92,8 +92,17 @@ These approved overrides take precedence over anything that conflicts in `docs/S
 
 ### Minimal Gateway & Replica Load Balancing
 - Explicit `inventory-1` and `inventory-2` services sit behind `gateway-1` and `gateway-2`, with round-robin routing over `INVENTORY_URLS` so Node's HTTP keep-alive pool distributes load across both replicas instead of pinning to one IP.
+- Gateway uses bounded persistent keep-alive `http.Agent` / `https.Agent` pools (`maxSockets: 128` per upstream origin) so 1,000-request client bursts never slam `inventory` with 500 cold TCP handshakes (which previously triggered 535 HTTP `503`s in Test 1).
 - Gateway parses request bodies as raw `Buffer`s so `/api/payments/webhook` forwards exact bytes untouched for HMAC verification in Phase 3, and strips client-supplied internal headers (`x-user-id`, `x-user-role`, `x-service-token`).
 - Both `gateway` and `inventory` listen with `backlog: 4096` (up from Node's default `511`), after Test 1 immediately reproduced `ECONNREFUSED` under a 1,000-request burst on Windows loopback.
+
+### Phase 2 Shedding & Hot-Row Contention Fix (Measured)
+- Baseline measurement on 2 `inventory` replicas (`MAX_CONCURRENT_RESERVES=200`, `DB_POOL_MAX=20`, cold pool, no per-key serializer):
+  - 500-concurrent no-retry burst (`client_peak=500`): shed `40` (`pool_connect_timeout`), `47` (`concurrency_gate`), and `53` (`concurrency_gate`). Zero `lock_timeout`, `statement_timeout`, or `deadlock`.
+  - 1,000-concurrent Test 1 (`client_peak=1000`): `0`, `499`, and `538` `concurrency_gate` 429 retries.
+- First fix (pool warmup + bounded DB slot queue + `MAX_CONCURRENT_RESERVES=600` + Redis `sold_out` re-check on wake-up) eliminated `concurrency_gate` shedding, but Run 15/20 hit a 36-way Postgres `EvalPlanQual` lock-convoy stall (`statement_timeout: 3`, `pool_connect_timeout: 370`, `CONTEXT: while rechecking updated tuple (8,59) in relation "stock"`).
+- Final fix added a bounded **per-`(store_id, product_id)` FIFO serializer** inside each `inventory` replica (1 active DB transaction per hot key per replica; other products remain parallel; Redis `sold_out` written outside the DB connection right before releasing the per-key turn so queued sold-out waiters drain in `409` without touching Postgres). Result: `20/20` 500-way no-retry bursts (`429=0`, `err=0`) and `20/20` 1,000-way Test 1 runs (`429_retries=0`, `err=0`, `srv_peak=128+128` via gateway keep-alive pool).
+- Also fixed `docker-compose.yml` Postgres healthcheck to `pg_isready -h 127.0.0.1` so `migrate` never starts against Postgres's temporary initdb Unix socket right before fast shutdown.
 
 ### Clean-Clone Start Script
 - Docker Compose v5.5.1 `--wait` returns exit code `1` when one-shot `restart: "no"` services (`migrate`, `redpanda-init`) exit `0` during the wait loop. `scripts/start.mjs` (`node scripts/start.mjs` / `pnpm up`) copies `.env.example` to `.env` if absent, runs `docker compose up -d --build`, and waits cleanly until one-shot jobs exit `0` and all running services report `healthy`.

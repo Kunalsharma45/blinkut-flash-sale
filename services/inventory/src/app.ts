@@ -24,7 +24,7 @@ import {
 } from '@blinkut/shared';
 import { runInvariantAudit } from './auditor.js';
 import type { InventoryConfig } from './config.js';
-import { InventoryMetrics } from './metrics.js';
+import { InventoryMetrics, type ShedCause } from './metrics.js';
 import { runSweepBatch } from './sweeper.js';
 
 interface StockRow {
@@ -52,21 +52,132 @@ interface ReservationRow {
   epoch: string;
 }
 
-function isContentionError(err: unknown): { contention: boolean; deadlock: boolean } {
+function createKeyedQueue(waitTimeoutMs: number) {
+  const queues = new Map<
+    string,
+    {
+      active: boolean;
+      waiters: Array<{
+        resolve: (waited: boolean) => void;
+        reject: (err: Error) => void;
+        timer: ReturnType<typeof setTimeout>;
+      }>;
+    }
+  >();
+
+  return {
+    acquire(key: string): Promise<boolean> {
+      let state = queues.get(key);
+      if (!state) {
+        state = { active: true, waiters: [] };
+        queues.set(key, state);
+        return Promise.resolve(false);
+      }
+      if (!state.active) {
+        state.active = true;
+        return Promise.resolve(false);
+      }
+
+      const currentState = state;
+      return new Promise<boolean>((resolve, reject) => {
+        const entry = {
+          resolve,
+          reject,
+          timer: setTimeout(() => {
+            const idx = currentState.waiters.indexOf(entry);
+            if (idx >= 0) {
+              currentState.waiters.splice(idx, 1);
+            }
+            if (!currentState.active && currentState.waiters.length === 0) {
+              queues.delete(key);
+            }
+            reject(new Error('timeout exceeded when trying to connect'));
+          }, waitTimeoutMs),
+        };
+        entry.timer.unref?.();
+        currentState.waiters.push(entry);
+      });
+    },
+    release(key: string): void {
+      const state = queues.get(key);
+      if (!state) {
+        return;
+      }
+      const next = state.waiters.shift();
+      if (next) {
+        clearTimeout(next.timer);
+        next.resolve(true);
+        return;
+      }
+      state.active = false;
+      queues.delete(key);
+    },
+  };
+}
+
+function createDbSlotQueue(maxSlots: number, waitTimeoutMs: number) {
+  let active = 0;
+  const waiters: Array<{
+    resolve: (waited: boolean) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+
+  return {
+    acquire(): Promise<boolean> {
+      if (active < maxSlots) {
+        active += 1;
+        return Promise.resolve(false);
+      }
+
+      return new Promise<boolean>((resolve, reject) => {
+        const entry = {
+          resolve,
+          reject,
+          timer: setTimeout(() => {
+            const idx = waiters.indexOf(entry);
+            if (idx >= 0) {
+              waiters.splice(idx, 1);
+            }
+            const err = new Error('timeout exceeded when trying to connect');
+            reject(err);
+          }, waitTimeoutMs),
+        };
+        entry.timer.unref?.();
+        waiters.push(entry);
+      });
+    },
+    release(): void {
+      const next = waiters.shift();
+      if (next) {
+        clearTimeout(next.timer);
+        next.resolve(true);
+        return;
+      }
+      active = Math.max(0, active - 1);
+    },
+  };
+}
+
+function classifyContentionError(err: unknown): ShedCause | null {
   const code = (err as { code?: string })?.code;
   const msg = err instanceof Error ? err.message : '';
   if (code === '40P01') {
-    return { contention: true, deadlock: true };
+    return 'deadlock';
   }
-  if (
-    code === '55P03' ||
-    code === '57014' ||
-    code === '53300' ||
-    msg.includes('timeout exceeded when trying to connect')
-  ) {
-    return { contention: true, deadlock: false };
+  if (code === '55P03') {
+    return 'lock_timeout';
   }
-  return { contention: false, deadlock: false };
+  if (code === '57014') {
+    return 'statement_timeout';
+  }
+  if (code === '53300') {
+    return 'too_many_connections';
+  }
+  if (msg.includes('timeout exceeded when trying to connect')) {
+    return 'pool_connect_timeout';
+  }
+  return null;
 }
 
 export interface InventoryAppHandle {
@@ -91,6 +202,30 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
     lockTimeoutMs: config.dbLockTimeoutMs ?? 2_000,
     statementTimeoutMs: config.dbStatementTimeoutMs ?? 5_000,
   });
+
+  // Warm a subset of pooled connections so the first cold burst does not time out
+  // waiting on initial TCP/auth handshakes to Postgres.
+  const warmupCount = Math.min(config.dbPoolMax, 10);
+  try {
+    await Promise.all(
+      Array.from({ length: warmupCount }, () => pool.query('SELECT 1')),
+    );
+  } catch (err) {
+    logger.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      'inventory_pool_warmup_failed',
+    );
+  }
+
+  // Reserve 2 pool connections as headroom for health checks, confirm, release, and sweeper.
+  const reserveDbSlots = Math.max(1, config.dbPoolMax - 2);
+  const reserveDbQueue = createDbSlotQueue(
+    reserveDbSlots,
+    config.dbConnectTimeoutMs ?? 2_000,
+  );
+  // Serialize hot-key updates within each replica so Postgres never hits an N-way
+  // EvalPlanQual lock convoy on a single stock row (other products stay parallel).
+  const perKeyQueue = createKeyedQueue(config.dbConnectTimeoutMs ?? 2_000);
 
   const redis = new Redis(config.redisUrl, {
     protocol: 2,
@@ -257,146 +392,185 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
 
     const { store_id: storeId, product_id: productId, qty } = parsed.data;
 
-    // Fast sold-out reject (never grants stock).
-    if (await isFastSoldOut(storeId, productId)) {
-      metrics.recordReserveResult('sold_out');
-      return reply.code(409).send({ error: 'sold_out' });
-    }
-
-    if (inFlightReserves >= config.maxConcurrentReserves) {
-      metrics.recordReserveResult('shed_429');
-      return reply.header('retry-after', '1').code(429).send({ error: 'overloaded' });
-    }
-
-    inFlightReserves += 1;
-    const correlationId =
-      (request.headers[CORRELATION_ID_HEADER] as string | undefined) ?? request.correlationId;
-
+    // Track true peak incoming reserve concurrency (including requests rejected by gate).
+    metrics.enterReserve();
     try {
-      const outcome = await withTransaction(pool, async (client) => {
-        const updatedRes = await client.query<StockRow>(
-          `UPDATE stock
-           SET available = available - $1,
-               held = held + $1,
-               version = version + 1,
-               updated_at = now()
-           WHERE store_id = $2
-             AND product_id = $3
-             AND available >= $1
-           RETURNING store_id, product_id, name, price_cents, total, available, held, sold, version, epoch`,
-          [qty, storeId, productId],
-        );
-
-        const updated = updatedRes.rows[0];
-        if (!updated) {
-          const existsRes = await client.query<{ available: number; version: string }>(
-            'SELECT available, version FROM stock WHERE store_id = $1 AND product_id = $2',
-            [storeId, productId],
-          );
-          const existing = existsRes.rows[0];
-          if (!existing) {
-            return { kind: 'not_found' as const };
-          }
-          return {
-            kind: 'insufficient' as const,
-            available: existing.available,
-            version: Number(existing.version),
-          };
-        }
-
-        const reservationId = randomUUID();
-        const newVersion = Number(updated.version);
-
-        await client.query(
-          `INSERT INTO reservations (id, user_id, store_id, product_id, qty, status, expires_at, epoch)
-           VALUES ($1, $2, $3, $4, $5, 'HELD', now() + ($6::text || ' seconds')::interval, $7)`,
-          [
-            reservationId,
-            userId,
-            storeId,
-            productId,
-            qty,
-            String(config.reservationTtlSeconds),
-            updated.epoch,
-          ],
-        );
-
-        const env = createEventEnvelope({
-          type: 'stock.reserved',
-          correlation_id: correlationId,
-          causation_id: null,
-          key: buildPartitionKey(storeId, productId),
-          aggregate_version: newVersion,
-          data: {
-            store_id: storeId,
-            product_id: productId,
-            available: updated.available,
-            held: updated.held,
-            sold: updated.sold,
-            total: updated.total,
-            version: newVersion,
-            epoch: Number(updated.epoch),
-            reservation_id: reservationId,
-            qty,
-          },
-        });
-
-        await insertOutboxEvent(client, TOPICS.INVENTORY_EVENTS, env);
-
-        return {
-          kind: 'reserved' as const,
-          reservationId,
-          available: updated.available,
-          version: newVersion,
-        };
-      });
-
-      if (outcome.kind === 'not_found') {
-        metrics.recordReserveResult('not_found');
-        return reply.code(404).send({ error: 'product_not_found' });
-      }
-
-      if (outcome.kind === 'insufficient') {
-        if (outcome.available === 0) {
-          await writeSoldOutState(storeId, productId, 'sold_out', outcome.version);
-          metrics.recordReserveResult('sold_out');
-        } else {
-          // SPEC section 5: failing qty > remaining (> 0) must NOT mark product sold out.
-          metrics.recordReserveResult('insufficient');
-        }
+      // Fast sold-out reject (never grants stock).
+      if (await isFastSoldOut(storeId, productId)) {
+        metrics.recordReserveResult('sold_out');
         return reply.code(409).send({ error: 'sold_out' });
       }
 
-      if (outcome.available === 0) {
-        await writeSoldOutState(storeId, productId, 'sold_out', outcome.version);
-      }
-
-      relay?.wake();
-      metrics.recordReserveResult('ok');
-      return reply.code(200).send({ reservation_id: outcome.reservationId });
-    } catch (err) {
-      const { contention, deadlock } = isContentionError(err);
-      if (deadlock) {
-        metrics.recordDeadlock();
-      }
-      if (contention) {
-        metrics.recordReserveResult('shed_429');
-        logger.warn(
-          {
-            store_id: storeId,
-            product_id: productId,
-            deadlock,
-            pg_code: (err as { code?: string })?.code,
-          },
-          'reserve_shed_429',
-        );
+      if (inFlightReserves >= config.maxConcurrentReserves) {
+        metrics.recordShed('concurrency_gate');
         return reply.header('retry-after', '1').code(429).send({ error: 'overloaded' });
       }
-      metrics.recordReserveResult('error');
-      logger.error({ err: err instanceof Error ? err.message : String(err) }, 'reserve_error');
-      return reply.code(500).send({ error: 'internal_error' });
+
+      inFlightReserves += 1;
+      const correlationId =
+        (request.headers[CORRELATION_ID_HEADER] as string | undefined) ?? request.correlationId;
+
+      try {
+        const hotKey = buildPartitionKey(storeId, productId);
+        const waitedForKey = await perKeyQueue.acquire(hotKey);
+        let outcome:
+          | { kind: 'not_found' }
+          | { kind: 'insufficient'; available: number; version: number }
+          | { kind: 'reserved'; reservationId: string; available: number; version: number }
+          | { kind: 'fast_sold_out' };
+
+        try {
+          // If this request waited behind another reserve for the same key, check Redis
+          // sold-out before taking a DB slot so sold-out bursts drain in microseconds.
+          if (waitedForKey && (await isFastSoldOut(storeId, productId))) {
+            outcome = { kind: 'fast_sold_out' as const };
+          } else {
+            const waitedForDb = await reserveDbQueue.acquire();
+            try {
+              if (waitedForDb && (await isFastSoldOut(storeId, productId))) {
+                outcome = { kind: 'fast_sold_out' as const };
+              } else {
+                outcome = await withTransaction(pool, async (client) => {
+                  const updatedRes = await client.query<StockRow>(
+                    `UPDATE stock
+                     SET available = available - $1,
+                         held = held + $1,
+                         version = version + 1,
+                         updated_at = now()
+                     WHERE store_id = $2
+                       AND product_id = $3
+                       AND available >= $1
+                     RETURNING store_id, product_id, name, price_cents, total, available, held, sold, version, epoch`,
+                    [qty, storeId, productId],
+                  );
+
+                  const updated = updatedRes.rows[0];
+                  if (!updated) {
+                    const existsRes = await client.query<{ available: number; version: string }>(
+                      'SELECT available, version FROM stock WHERE store_id = $1 AND product_id = $2',
+                      [storeId, productId],
+                    );
+                    const existing = existsRes.rows[0];
+                    if (!existing) {
+                      return { kind: 'not_found' as const };
+                    }
+                    return {
+                      kind: 'insufficient' as const,
+                      available: existing.available,
+                      version: Number(existing.version),
+                    };
+                  }
+
+                  const reservationId = randomUUID();
+                  const newVersion = Number(updated.version);
+
+                  await client.query(
+                    `INSERT INTO reservations (id, user_id, store_id, product_id, qty, status, expires_at, epoch)
+                     VALUES ($1, $2, $3, $4, $5, 'HELD', now() + ($6::text || ' seconds')::interval, $7)`,
+                    [
+                      reservationId,
+                      userId,
+                      storeId,
+                      productId,
+                      qty,
+                      String(config.reservationTtlSeconds),
+                      updated.epoch,
+                    ],
+                  );
+
+                  const env = createEventEnvelope({
+                    type: 'stock.reserved',
+                    correlation_id: correlationId,
+                    causation_id: null,
+                    key: hotKey,
+                    aggregate_version: newVersion,
+                    data: {
+                      store_id: storeId,
+                      product_id: productId,
+                      available: updated.available,
+                      held: updated.held,
+                      sold: updated.sold,
+                      total: updated.total,
+                      version: newVersion,
+                      epoch: Number(updated.epoch),
+                      reservation_id: reservationId,
+                      qty,
+                    },
+                  });
+
+                  await insertOutboxEvent(client, TOPICS.INVENTORY_EVENTS, env);
+
+                  return {
+                    kind: 'reserved' as const,
+                    reservationId,
+                    available: updated.available,
+                    version: newVersion,
+                  };
+                });
+              }
+            } finally {
+              reserveDbQueue.release();
+            }
+
+            // Publish sold-out flag BEFORE releasing the per-key turn so the very next
+            // waiter on this replica sees sold_out immediately without hitting Postgres.
+            if (
+              (outcome.kind === 'reserved' && outcome.available === 0) ||
+              (outcome.kind === 'insufficient' && outcome.available === 0)
+            ) {
+              await writeSoldOutState(storeId, productId, 'sold_out', outcome.version);
+            }
+          }
+        } finally {
+          perKeyQueue.release(hotKey);
+        }
+
+        if (outcome.kind === 'fast_sold_out') {
+          metrics.recordReserveResult('sold_out');
+          return reply.code(409).send({ error: 'sold_out' });
+        }
+
+        if (outcome.kind === 'not_found') {
+          metrics.recordReserveResult('not_found');
+          return reply.code(404).send({ error: 'product_not_found' });
+        }
+
+        if (outcome.kind === 'insufficient') {
+          if (outcome.available === 0) {
+            metrics.recordReserveResult('sold_out');
+          } else {
+            // SPEC section 5: failing qty > remaining (> 0) must NOT mark product sold out.
+            metrics.recordReserveResult('insufficient');
+          }
+          return reply.code(409).send({ error: 'sold_out' });
+        }
+
+        relay?.wake();
+        metrics.recordReserveResult('ok');
+        return reply.code(200).send({ reservation_id: outcome.reservationId });
+      } catch (err) {
+        const shedCause = classifyContentionError(err);
+        if (shedCause) {
+          metrics.recordShed(shedCause);
+          logger.warn(
+            {
+              store_id: storeId,
+              product_id: productId,
+              shed_cause: shedCause,
+              pg_code: (err as { code?: string })?.code,
+            },
+            'reserve_shed_429',
+          );
+          return reply.header('retry-after', '1').code(429).send({ error: 'overloaded' });
+        }
+        metrics.recordReserveResult('error');
+        logger.error({ err: err instanceof Error ? err.message : String(err) }, 'reserve_error');
+        return reply.code(500).send({ error: 'internal_error' });
+      } finally {
+        inFlightReserves -= 1;
+      }
     } finally {
-      inFlightReserves -= 1;
+      metrics.leaveReserve();
     }
   });
 
@@ -493,11 +667,11 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
 
         return reply.code(result.code).send(result.body);
       } catch (err) {
-        const { contention, deadlock } = isContentionError(err);
-        if (deadlock) {
+        const shedCause = classifyContentionError(err);
+        if (shedCause === 'deadlock') {
           metrics.recordDeadlock();
         }
-        if (contention) {
+        if (shedCause) {
           return reply.header('retry-after', '1').code(429).send({ error: 'overloaded' });
         }
         logger.error({ err: err instanceof Error ? err.message : String(err) }, 'begin_payment_error');
@@ -661,11 +835,11 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
         relay?.wake();
         return reply.code(result.code).send(result.body);
       } catch (err) {
-        const { contention, deadlock } = isContentionError(err);
-        if (deadlock) {
+        const shedCause = classifyContentionError(err);
+        if (shedCause === 'deadlock') {
           metrics.recordDeadlock();
         }
-        if (contention) {
+        if (shedCause) {
           return reply.header('retry-after', '1').code(429).send({ error: 'overloaded' });
         }
         logger.error({ err: err instanceof Error ? err.message : String(err) }, 'confirm_error');
@@ -803,11 +977,11 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
         relay?.wake();
         return reply.code(result.code).send(result.body);
       } catch (err) {
-        const { contention, deadlock } = isContentionError(err);
-        if (deadlock) {
+        const shedCause = classifyContentionError(err);
+        if (shedCause === 'deadlock') {
           metrics.recordDeadlock();
         }
-        if (contention) {
+        if (shedCause) {
           return reply.header('retry-after', '1').code(429).send({ error: 'overloaded' });
         }
         logger.error({ err: err instanceof Error ? err.message : String(err) }, 'release_error');
@@ -972,6 +1146,10 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
     metrics.recordAuditResult(report.oversell_violations_total);
     return reply.code(200).send(report);
   });
+
+  app.get('/internal/stats', { preHandler: serviceAuth }, (_request, reply) =>
+    reply.code(200).send(metrics.snapshot()),
+  );
 
   await app.ready();
 

@@ -21,7 +21,7 @@ const InventoryEnvSchema = z.object({
   DB_LOCK_TIMEOUT_MS: positiveIntFromEnv(2_000),
   DB_STATEMENT_TIMEOUT_MS: positiveIntFromEnv(5_000),
   DB_CONNECT_TIMEOUT_MS: positiveIntFromEnv(2_000),
-  MAX_CONCURRENT_RESERVES: positiveIntFromEnv(200),
+  MAX_CONCURRENT_RESERVES: positiveIntFromEnv(600),
   SWEEPER_INTERVAL_MS: positiveIntFromEnv(1_000),
   AUDITOR_INTERVAL_MS: positiveIntFromEnv(5_000),
 });

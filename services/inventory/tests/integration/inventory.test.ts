@@ -1,4 +1,5 @@
 import { Agent, request as httpRequest } from 'node:http';
+import { createConnection, type Socket } from 'node:net';
 import { resolve } from 'node:path';
 import { Admin } from '@platformatic/kafka';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
@@ -45,9 +46,63 @@ interface AuditSnapshot {
   oversell_violations_total: number;
 }
 
-const httpAgent = new Agent({ keepAlive: true, maxSockets: 150, maxFreeSockets: 150 });
+/**
+ * Pre-opens `count` distinct TCP sockets in small batches (avoiding OS SYN
+ * backlog drops such as Windows loopback SOMAXCONN) so a subsequent Promise.all
+ * can transmit all `count` HTTP requests truly simultaneously.
+ */
+async function createPrewarmedAgent(
+  url: string,
+  count: number,
+): Promise<{ agent: Agent; openSockets: number }> {
+  const parsed = new URL(url);
+  const port = Number(parsed.port || 80);
+  const host = parsed.hostname;
+  const pool: Socket[] = [];
+  const batchSize = 20;
+
+  for (let i = 0; i < count; i += batchSize) {
+    const size = Math.min(batchSize, count - i);
+    const batch = await Promise.all(
+      Array.from({ length: size }, () =>
+        new Promise<Socket>((resolveSocket, rejectSocket) => {
+          const sock = createConnection({ host, port });
+          sock.setNoDelay(true);
+          sock.once('connect', () => {
+            sock.removeListener('error', rejectSocket);
+            resolveSocket(sock);
+          });
+          sock.once('error', rejectSocket);
+        }),
+      ),
+    );
+    pool.push(...batch);
+    await new Promise((r) => setTimeout(r, 2));
+  }
+
+  const agent = new Agent({ keepAlive: true, maxSockets: count, maxFreeSockets: count });
+  const baseCreate = agent.createConnection.bind(agent);
+  agent.createConnection = (options, onCreate) => {
+    const pre = pool.pop();
+    if (pre && !pre.destroyed) {
+      return pre;
+    }
+    return baseCreate(options, onCreate);
+  };
+
+  const origDestroy = agent.destroy.bind(agent);
+  agent.destroy = () => {
+    while (pool.length > 0) {
+      pool.pop()?.destroy();
+    }
+    origDestroy();
+  };
+
+  return { agent, openSockets: pool.length };
+}
 
 function postJsonKeepAlive(
+  agent: Agent,
   url: string,
   body: Record<string, unknown>,
   headers: Record<string, string>,
@@ -61,7 +116,7 @@ function postJsonKeepAlive(
         port: parsed.port,
         path: `${parsed.pathname}${parsed.search}`,
         method: 'POST',
-        agent: httpAgent,
+        agent,
         headers: {
           'content-type': 'application/json',
           'content-length': String(payload.length),
@@ -91,6 +146,7 @@ function postJsonKeepAlive(
 }
 
 async function reserveWithRetry429(params: {
+  agent?: Agent;
   gatewayUrl: string;
   token: string;
   storeId: string;
@@ -105,17 +161,39 @@ async function reserveWithRetry429(params: {
 }> {
   const maxRetries = params.maxRetries ?? 30;
   let retries429 = 0;
+  const localAgent = params.agent;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    const res = await postJsonKeepAlive(
-      `${params.gatewayUrl}/api/cart/reserve`,
-      {
-        store_id: params.storeId,
-        product_id: params.productId,
-        qty: params.qty,
-      },
-      { authorization: `Bearer ${params.token}` },
-    );
+    const res = localAgent
+      ? await postJsonKeepAlive(
+          localAgent,
+          `${params.gatewayUrl}/api/cart/reserve`,
+          {
+            store_id: params.storeId,
+            product_id: params.productId,
+            qty: params.qty,
+          },
+          { authorization: `Bearer ${params.token}`, connection: 'keep-alive' },
+        )
+      : await fetch(`${params.gatewayUrl}/api/cart/reserve`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${params.token}`,
+          },
+          body: JSON.stringify({
+            store_id: params.storeId,
+            product_id: params.productId,
+            qty: params.qty,
+          }),
+        }).then(async (r) => ({
+          status: r.status,
+          headers: {
+            'x-inventory-replica': r.headers.get('x-inventory-replica') ?? undefined,
+            'retry-after': r.headers.get('retry-after') ?? undefined,
+          },
+          text: await r.text(),
+        }));
 
     const replicaId = res.headers['x-inventory-replica'];
 
@@ -239,7 +317,7 @@ describe('Phase 2 Inventory & Minimal Gateway (Testcontainers, 2 replicas)', () 
       reservationTtlSeconds: 120,
       safetyDeadlineSeconds: 180,
       dbPoolMax: 15,
-      maxConcurrentReserves: 200,
+      maxConcurrentReserves: 600,
       sweeperIntervalMs: 100,
       auditorIntervalMs: 60_000,
       logLevel: 'silent' as const,
@@ -260,11 +338,13 @@ describe('Phase 2 Inventory & Minimal Gateway (Testcontainers, 2 replicas)', () 
       logLevel: 'silent',
     });
     gatewayUrl = await gateway.listen({ port: 0, host: '127.0.0.1', backlog: 4096 });
-    closeGateway = () => gateway.close();
+    closeGateway = () => {
+      gateway.server.closeAllConnections();
+      return gateway.close();
+    };
   });
 
   afterAll(async () => {
-    httpAgent.destroy();
     await closeGateway?.();
     await inv1?.close();
     await inv2?.close();
@@ -280,41 +360,120 @@ describe('Phase 2 Inventory & Minimal Gateway (Testcontainers, 2 replicas)', () 
   it('Test 1: stock 100, 1,000 concurrent reserves of qty 1 via HTTP gateway (2 inventory replicas)', async () => {
     const storeId = 'test1-store';
     const productId = 'test1-product';
+    const { agent, openSockets } = await createPrewarmedAgent(gatewayUrl, 1000);
+    expect(openSockets).toBe(1000);
     const { users } = await evalSetup(storeId, productId, 100, 1000);
     expect(users).toHaveLength(1000);
 
-    const results = await Promise.all(
-      users.map((u) =>
-        reserveWithRetry429({
-          gatewayUrl,
-          token: u.token,
-          storeId,
-          productId,
-          qty: 1,
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    try {
+      const results = await Promise.all(
+        users.map(async (u) => {
+          inFlight += 1;
+          if (inFlight > peakInFlight) {
+            peakInFlight = inFlight;
+          }
+          try {
+            return await reserveWithRetry429({
+              agent,
+              gatewayUrl,
+              token: u.token,
+              storeId,
+              productId,
+              qty: 1,
+            });
+          } finally {
+            inFlight -= 1;
+          }
         }),
-      ),
-    );
+      );
 
-    const succeeded = results.filter((r) => r.status === 200);
-    const soldOut = results.filter((r) => r.status === 409);
-    const unexpected = results.filter((r) => r.status !== 200 && r.status !== 409);
-    const replicasHit = new Set(results.map((r) => r.replicaId).filter(Boolean));
+      const succeeded = results.filter((r) => r.status === 200);
+      const soldOut = results.filter((r) => r.status === 409);
+      const unexpected = results.filter((r) => r.status !== 200 && r.status !== 409);
+      const replicasHit = new Set(results.map((r) => r.replicaId).filter(Boolean));
 
-    expect(unexpected).toEqual([]);
-    expect(succeeded).toHaveLength(100);
-    expect(soldOut).toHaveLength(900);
-    expect(replicasHit.size).toBe(2);
+      expect(peakInFlight).toBe(1000);
+      expect(unexpected).toEqual([]);
+      expect(succeeded).toHaveLength(100);
+      expect(soldOut).toHaveLength(900);
+      expect(replicasHit.size).toBe(2);
 
-    const snap = await getStock(storeId, productId);
-    expect(snap.available).toBe(0);
-    expect(snap.held).toBe(100);
-    expect(snap.sold).toBe(0);
-    expect(snap.total).toBe(100);
+      const snap = await getStock(storeId, productId);
+      expect(snap.available).toBe(0);
+      expect(snap.held).toBe(100);
+      expect(snap.sold).toBe(0);
+      expect(snap.total).toBe(100);
 
-    const audit = await getAudit();
-    expect(audit.oversell_violations_total).toBe(0);
-    expect(audit.violations).toEqual([]);
-    expect(getTotalDeadlocks()).toBe(0);
+      const audit = await getAudit();
+      expect(audit.oversell_violations_total).toBe(0);
+      expect(audit.violations).toEqual([]);
+      expect(getTotalDeadlocks()).toBe(0);
+    } finally {
+      agent.destroy();
+    }
+  });
+
+  it('Test 1b (SPEC 8): burst of 500 truly concurrent reserves with NO retries sheds zero 429s', async () => {
+    const storeId = 'burst500-int-store';
+    const productId = 'burst500-int-product';
+    const { agent, openSockets } = await createPrewarmedAgent(gatewayUrl, 500);
+    expect(openSockets).toBe(500);
+    const { users } = await evalSetup(storeId, productId, 100, 500);
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    try {
+      const results = await Promise.all(
+        users.map(async (u) => {
+          inFlight += 1;
+          if (inFlight > peakInFlight) {
+            peakInFlight = inFlight;
+          }
+          try {
+            const res = await postJsonKeepAlive(
+              agent,
+              `${gatewayUrl}/api/cart/reserve`,
+              { store_id: storeId, product_id: productId, qty: 1 },
+              { authorization: `Bearer ${u.token}`, connection: 'keep-alive' },
+            );
+            return {
+              status: res.status,
+              replicaId: res.headers['x-inventory-replica'],
+            };
+          } finally {
+            inFlight -= 1;
+          }
+        }),
+      );
+
+      const succeeded = results.filter((r) => r.status === 200);
+      const soldOut = results.filter((r) => r.status === 409);
+      const shed429 = results.filter((r) => r.status === 429);
+      const unexpected = results.filter(
+        (r) => r.status !== 200 && r.status !== 409 && r.status !== 429,
+      );
+      const replicasHit = new Set(results.map((r) => r.replicaId).filter(Boolean));
+
+      expect(peakInFlight).toBe(500);
+      expect(unexpected).toEqual([]);
+      expect(shed429).toHaveLength(0);
+      expect(succeeded).toHaveLength(100);
+      expect(soldOut).toHaveLength(400);
+      expect(replicasHit.size).toBe(2);
+
+      const snap = await getStock(storeId, productId);
+      expect(snap.available).toBe(0);
+      expect(snap.held).toBe(100);
+      expect(snap.sold).toBe(0);
+      expect((await getAudit()).oversell_violations_total).toBe(0);
+      expect(getTotalDeadlocks()).toBe(0);
+    } finally {
+      agent.destroy();
+    }
   });
 
   it('enforces partial-qty sold-out rule, 404 unknown product, qty bounds, auth, and eval limits', async () => {
@@ -506,17 +665,20 @@ describe('Phase 2 Inventory & Minimal Gateway (Testcontainers, 2 replicas)', () 
     const deadlocksBefore = getTotalDeadlocks();
 
     const activeIds: string[] = [];
+    const { agent: test2aAgent } = await createPrewarmedAgent(gatewayUrl, 250);
 
     // Run 250 concurrent operations mixing reserve, release, confirm, and forced expiry
-    await Promise.all(
-      users.map(async (u, idx) => {
-        const res = await reserveWithRetry429({
-          gatewayUrl,
-          token: u.token,
-          storeId,
-          productId,
-          qty: 1,
-        });
+    try {
+      await Promise.all(
+        users.map(async (u, idx) => {
+          const res = await reserveWithRetry429({
+            agent: test2aAgent,
+            gatewayUrl,
+            token: u.token,
+            storeId,
+            productId,
+            qty: 1,
+          });
         if (res.status !== 200 || !res.reservationId) {
           return;
         }
@@ -545,6 +707,9 @@ describe('Phase 2 Inventory & Minimal Gateway (Testcontainers, 2 replicas)', () 
         }
       }),
     );
+    } finally {
+      test2aAgent.destroy();
+    }
 
     // Let sweeper process all expired rows
     await new Promise((r) => setTimeout(r, 800));

@@ -605,16 +605,18 @@ describe('Phase 3 Checkout Saga, Payment Mock & Notification (Tests 3-6)', () =>
     });
     const { id: orderId } = (await co.json()) as { id: string };
 
-    // Simulate broker outage > 180s safety deadline: expire the reservation on inventory
+    // Simulate broker outage > 180s safety deadline: expire the reservation on inventory.
+    // Wait via polling because the 250ms background sweeper may already hold the row lock
+    // (FOR UPDATE SKIP LOCKED) when runSweepOnce() runs concurrently.
     await inventory.pool.query(
       "UPDATE reservations SET expires_at = now() - interval '1 second' WHERE id = $1",
       [reservationId],
     );
-    await inventory.runSweepOnce();
-
-    const afterExpiry = await getStock('t6d-store', 't6d-prod');
-    expect(afterExpiry.available).toBe(1);
-    expect(afterExpiry.held).toBe(0);
+    await waitFor(async () => {
+      await inventory.runSweepOnce();
+      const s = await getStock('t6d-store', 't6d-prod');
+      return s.available === 1 && s.held === 0 ? true : false;
+    });
 
     // Webhook succeeds anyway -> inventory rejects confirm -> checkout refunds
     const rawBody = JSON.stringify({

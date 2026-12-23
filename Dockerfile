@@ -9,13 +9,19 @@ COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages/shared/package.json ./packages/shared/
 COPY services/inventory/package.json ./services/inventory/
 COPY services/gateway/package.json ./services/gateway/
+COPY services/checkout/package.json ./services/checkout/
+COPY services/payment-mock/package.json ./services/payment-mock/
+COPY services/notification/package.json ./services/notification/
 RUN pnpm install --frozen-lockfile
 
 COPY packages/shared ./packages/shared
 COPY services ./services
 RUN pnpm --filter @blinkut/shared build \
  && pnpm --filter @blinkut/inventory build \
- && pnpm --filter @blinkut/gateway build
+ && pnpm --filter @blinkut/gateway build \
+ && pnpm --filter @blinkut/checkout build \
+ && pnpm --filter @blinkut/payment-mock build \
+ && pnpm --filter @blinkut/notification build
 
 FROM node:24.24.0-slim AS migrator
 WORKDIR /app
@@ -58,3 +64,48 @@ COPY --from=build /app/services/gateway/dist ./services/gateway/dist
 USER node
 EXPOSE 3000
 CMD ["node", "services/gateway/dist/server.js"]
+
+FROM node:24.24.0-slim AS checkout
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages/shared/package.json ./packages/shared/
+COPY --from=build /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=build /app/packages/shared/dist ./packages/shared/dist
+COPY --from=build /app/services/checkout/package.json ./services/checkout/
+COPY --from=build /app/services/checkout/node_modules ./services/checkout/node_modules
+COPY --from=build /app/services/checkout/dist ./services/checkout/dist
+USER node
+EXPOSE 3004
+CMD ["node", "services/checkout/dist/server.js"]
+
+FROM node:24.24.0-slim AS payment-mock
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages/shared/package.json ./packages/shared/
+COPY --from=build /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=build /app/packages/shared/dist ./packages/shared/dist
+COPY --from=build /app/services/payment-mock/package.json ./services/payment-mock/
+COPY --from=build /app/services/payment-mock/node_modules ./services/payment-mock/node_modules
+COPY --from=build /app/services/payment-mock/dist ./services/payment-mock/dist
+USER node
+EXPOSE 3005
+CMD ["node", "services/payment-mock/dist/server.js"]
+
+FROM node:24.24.0-slim AS notification
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages/shared/package.json ./packages/shared/
+COPY --from=build /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=build /app/packages/shared/dist ./packages/shared/dist
+COPY --from=build /app/services/notification/package.json ./services/notification/
+COPY --from=build /app/services/notification/node_modules ./services/notification/node_modules
+COPY --from=build /app/services/notification/dist ./services/notification/dist
+USER node
+EXPOSE 3006
+CMD ["node", "services/notification/dist/server.js"]

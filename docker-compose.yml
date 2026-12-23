@@ -28,6 +28,7 @@ x-gateway-env: &gateway-env
   INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Set INTERNAL_SERVICE_TOKEN in .env}
   ENABLE_EVAL: ${ENABLE_EVAL:-false}
   INVENTORY_URLS: http://inventory-1:3001,http://inventory-2:3001
+  CHECKOUT_URL: http://checkout:3004
   GATEWAY_UPSTREAM_MAX_SOCKETS: ${GATEWAY_UPSTREAM_MAX_SOCKETS:-128}
   GATEWAY_MAX_INFLIGHT_UPSTREAM: ${GATEWAY_MAX_INFLIGHT_UPSTREAM:-600}
   GATEWAY_UPSTREAM_QUEUE_TIMEOUT_MS: ${GATEWAY_UPSTREAM_QUEUE_TIMEOUT_MS:-5000}
@@ -220,6 +221,121 @@ services:
     networks:
       - blinkut_net
 
+  checkout:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: checkout
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PORT: "3004"
+      HOST: 0.0.0.0
+      CHECKOUT_DATABASE_URL: postgres://${CHECKOUT_DB_USER:-checkout_svc}:${CHECKOUT_DB_PASSWORD}@postgres:5432/${CHECKOUT_DB_NAME:-checkout_db}
+      KAFKA_BROKERS: redpanda:9092
+      INVENTORY_URL: http://inventory-1:3001
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Set INTERNAL_SERVICE_TOKEN in .env}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?Set PAYMENT_WEBHOOK_SECRET in .env}
+      ORDER_ID_NAMESPACE: ${ORDER_ID_NAMESPACE:-6ba7b810-9dad-11d1-80b4-00c04fd430c8}
+      CHECKOUT_PAYMENT_TIMEOUT_SECONDS: ${CHECKOUT_PAYMENT_TIMEOUT_SECONDS:-60}
+      BEGIN_PAYMENT_TIMEOUT_MS: ${BEGIN_PAYMENT_TIMEOUT_MS:-1000}
+      DB_POOL_MAX: ${CHECKOUT_DB_POOL_MAX:-20}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+      inventory-1:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3004/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+    networks:
+      - blinkut_net
+
+  payment-mock:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: payment-mock
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PORT: "3005"
+      HOST: 0.0.0.0
+      PAYMENT_MOCK_DATABASE_URL: postgres://${PAYMENT_MOCK_DB_USER:-payment_mock_svc}:${PAYMENT_MOCK_DB_PASSWORD}@postgres:5432/${PAYMENT_MOCK_DB_NAME:-payment_mock_db}
+      KAFKA_BROKERS: redpanda:9092
+      WEBHOOK_URL: http://gateway-1:3000/api/payments/webhook
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?Set PAYMENT_WEBHOOK_SECRET in .env}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Set INTERNAL_SERVICE_TOKEN in .env}
+      PAYMENT_MOCK_DELAY_MIN_MS: ${PAYMENT_MOCK_DELAY_MIN_MS:-1000}
+      PAYMENT_MOCK_DELAY_MAX_MS: ${PAYMENT_MOCK_DELAY_MAX_MS:-5000}
+      PAYMENT_MOCK_FAILURE_RATE: ${PAYMENT_MOCK_FAILURE_RATE:-0.1}
+      PAYMENT_MOCK_DUPLICATE_RATE: ${PAYMENT_MOCK_DUPLICATE_RATE:-0}
+      PAYMENT_MOCK_DROPPED_RATE: ${PAYMENT_MOCK_DROPPED_RATE:-0}
+      PAYMENT_MOCK_AUTO_WEBHOOKS: ${PAYMENT_MOCK_AUTO_WEBHOOKS:-true}
+      DB_POOL_MAX: ${PAYMENT_MOCK_DB_POOL_MAX:-10}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+      gateway-1:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3005/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+    networks:
+      - blinkut_net
+
+  notification:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: notification
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PORT: "3006"
+      HOST: 0.0.0.0
+      NOTIFICATION_DATABASE_URL: postgres://${NOTIFICATION_DB_USER:-notification_svc}:${NOTIFICATION_DB_PASSWORD}@postgres:5432/${NOTIFICATION_DB_NAME:-notification_db}
+      KAFKA_BROKERS: redpanda:9092
+      DB_POOL_MAX: ${NOTIFICATION_DB_POOL_MAX:-10}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3006/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+    networks:
+      - blinkut_net
+
   gateway-1:
     build:
       context: .
@@ -235,6 +351,8 @@ services:
       inventory-1:
         condition: service_healthy
       inventory-2:
+        condition: service_healthy
+      checkout:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
@@ -260,6 +378,8 @@ services:
       inventory-1:
         condition: service_healthy
       inventory-2:
+        condition: service_healthy
+      checkout:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]

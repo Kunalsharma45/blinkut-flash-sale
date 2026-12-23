@@ -110,6 +110,7 @@ These approved overrides take precedence over anything that conflicts in `docs/S
 ### Gateway Upstream Queue Bounding
 - Node's `http.Agent` (`maxSockets: 128`) maintains an **unbounded** internal `requests` queue once sockets are busy. Placed an explicit bounded per-origin semaphore + total in-flight cap (`GATEWAY_MAX_INFLIGHT_UPSTREAM=600` per replica, `GATEWAY_UPSTREAM_QUEUE_TIMEOUT_MS=5000`) directly in front of `http.Agent` so overflow or queue wait timeout returns `429` with `Retry-After: 1` while a 500-request burst still gets zero `429`s (including during a Postgres background checkpoint).
 - `perKeyQueue` wait timeout is `5000ms` (matching `statement_timeout`, tagged distinctly as `per_key_queue_timeout`), while `DB_CONNECT_TIMEOUT_MS` and `DB_LOCK_TIMEOUT_MS` remain `2000ms`. (During testing with `2000ms` queue timeouts, a concurrent Postgres checkpoint slowed 71 commits past 2s total, shedding `pool_connect_timeout: 248` and `gateway` queue timeout `181` on Run 16/20.)
+- **Retry-After compliance prevents retry storms:** In `inventory.test.ts` Test 1 (1,000 truly concurrent requests hitting a single gateway with `maxTotalInFlight=600`), the test client previously multiplied `Retry-After: 1` by `50ms` instead of `1000ms`, hammering the gateway event loop with ~10,000 HS256 JWT verifications and burning all 31 retries before the first 600 drained (with zero sheds on `inventory-1`/`inventory-2`). Honoring `Retry-After` with small jitter dropped Test 1 to ~3s with 100/900/0.
 
 ### Phase 2 Shedding Summary (Measured)
 - Baseline (`MAX_CONCURRENT_RESERVES=200`, `DB_POOL_MAX=20`, cold pool, no per-key serializer):
@@ -122,3 +123,45 @@ These approved overrides take precedence over anything that conflicts in `docs/S
 
 ### Secrets Hygiene
 - `.env` is gitignored. `.env.example` contains only local-development placeholder values (`replace-with-...`), never the live deployment webhook secret (that stays strictly in untracked `.env` / deployment secrets).
+
+---
+
+## Phase 3 Checkout Saga, Payment Mock & Notification Decisions
+
+### Deterministic Order ID & Non-Poisoned Idempotency
+- `checkout` derives `order_id = uuidv5(reservation_id, ORDER_ID_NAMESPACE)`. Concurrent duplicate checkouts with the same `reservation_id` always compute the same `order_id`, making `inventory`'s `POST /internal/reservations/:id/begin-payment` naturally idempotent.
+- `begin-payment` is called **outside** any database transaction (Rule 5) with a `1s` timeout and a `CircuitBreaker` (opens for `5s` after `5` consecutive transport/timeout/5xx/429 failures; half-open single probe). Domain `4xx` responses never trip the breaker.
+- If `inventory` is unreachable or the circuit is open, `checkout` answers `503` with `Retry-After: 2` **without** inserting into `orders` or `idempotency_keys`, so the client can safely retry with the exact same `Idempotency-Key`.
+- Final uniqueness is enforced in PostgreSQL by `PRIMARY KEY (user_id, key)` on `idempotency_keys` and `UNIQUE (reservation_id)` on `orders`. On `23505` unique conflict, the failed transaction rolls back cleanly (zero orphan outbox events) and the handler re-reads `idempotency_keys` / `orders` to return `200` replay, `422` body mismatch, `403` wrong user, or `409` reused reservation.
+
+### Single Webhook Adapter & Raw-Byte HMAC
+- All webhook signature verification and payload parsing live in one module: `services/checkout/src/webhookAdapter.ts`.
+- Both `gateway` and `checkout` parse incoming webhook payloads as raw `Buffer`s (`parseAs: 'buffer'`) so JSON whitespace or key order is never altered before HMAC-SHA256 verification (`t=<unix>,v1=<hex>` over `<t>.<raw body>`).
+- Comparison uses `crypto.timingSafeEqual` on equal-length decoded hex buffers, and timestamps more than `300s` off are rejected with `401`.
+- Canonical webhook payload is `{"event_id","type":"payment.succeeded|payment.failed","order_id","payment_id","created_at"}`; the adapter also tolerates alternate provider fields (`status` and nested `data.order_id`, `data.payment_id`, `data.event_id`, `data.status`).
+- Every webhook logs and emits downstream events reusing the order's original `correlation_id` (not a brand-new random ID).
+
+### `payment-mock` Outbox & Admin Toggle
+- `payment-mock` keeps its own isolated DB (`charges`, `refunds`, `outbox`, `processed_events`), enforces idempotency with `order_id PRIMARY KEY` on both `charges` and `refunds`, and publishes `payment.refunded` to **`payment.events`** through its own `OutboxRelay`.
+- Admin runtime config (`GET /admin/config`, `PUT /admin/config`) is service-token protected on the private Docker network only (no published host port in Compose). `autoWebhooksEnabled` defaults to **`true`** (`ON`) so end-to-end flows work out of the box, while evaluators sending their own signed webhooks can turn it `false`.
+- Webhook delivery timers run in `afterCommit` (outside DB tx) and are cleared cleanly on shutdown.
+
+### Saga Crash Recovery Matrix
+
+| # | Crash / Failure Point | State Committed | What Recovers It | Invariant Preserved |
+|---|---|---|---|---|
+| 1 | `checkout` crashes **before** calling `inventory` `begin-payment` | None (`orders` & `idempotency_keys` empty; reservation still `HELD`) | Client retries `POST /api/checkout` with same `Idempotency-Key`; if client abandons, `inventory` TTL sweeper expires `HELD` after 120s | Zero oversell; no orphan order or charge |
+| 2 | `checkout` crashes **after** `begin-payment` succeeds (`PAYMENT_PENDING`), **before** committing `orders` tx | Reservation is `PAYMENT_PENDING` (180s safety deadline); no order row | On client retry with same key, `order_id = uuidv5(reservation_id)` matches and `begin-payment` returns `200` idempotently. If client never retries, `inventory` safety sweeper expires the reservation after 180s and returns stock | Zero stuck stock; idempotent recovery |
+| 3 | `inventory` crashes/unreachable during `begin-payment` | No order or `idempotency_keys` row written | `checkout` returns `503` + `Retry-After: 2` (circuit breaker opens after 5 consecutive failures). Client retries cleanly without poisoned key | No partial state; fast failure |
+| 4 | `checkout` crashes **after** committing `orders` (`PENDING_PAYMENT`) + `outbox`, **before** returning HTTP `200` | Order, `order_history`, `idempotency_keys`, `order.created`, and `payment.requested` committed atomically | Client retries with same `Idempotency-Key` and receives exact stored `200` replay; `OutboxRelay` delivers `payment.requested` independently | Single order; single charge |
+| 5 | `checkout` `OutboxRelay` crashes **after** publishing to Redpanda, **before** setting `published_at` | Message is in Redpanda; `outbox.published_at` still `NULL` | Restarted relay (or standby replica acquiring advisory lock) republishes; downstream `IdempotentConsumer` deduplicates via `processed_events` (`ON CONFLICT DO NOTHING`) | At-least-once delivery with exactly-once effect |
+| 6 | Redpanda broker is temporarily down when `checkout` or `inventory` commits | DB state + `outbox` row committed safely in Postgres | `OutboxRelay` retries with exponential backoff; events flow as soon as broker returns. If delay exceeds 180s and reservation expires, late confirm emits `inventory.confirm_rejected` → refund | Zero dual writes; zero oversell |
+| 7 | `payment-mock` crashes **after** committing `charges`, **before** sending webhook (or webhook dropped by network) | Charge recorded (`order_id PK`); order remains `PENDING_PAYMENT` | `checkout`'s 60s payment timeout sweeper (`FOR UPDATE SKIP LOCKED`) transitions order to `CANCELLED` and emits `inventory.release.requested`. If a late `payment.succeeded` webhook ever arrives later, `checkout` transitions `CANCELLED → REFUND_PENDING` → `payment-mock` refunds → `REFUNDED` | Stock released; late money always refunded |
+| 8 | `gateway` crashes while proxying webhook (or `checkout` crashes **after** committing `PAID` + `outbox`, **before** returning `200`) | Either uncommitted (no `processed_webhooks` row) or committed (`PAID`, `processed_webhooks`, `inventory.confirm.requested` in outbox) | Payment provider / `payment-mock` retries webhook with backoff. If uncommitted, processed cleanly; if committed, `processed_webhooks` deduplicates and returns `200` | Single `PAID` transition; single confirm |
+| 9 | `inventory` crashes **after** committing `CONFIRMED` + `stock.confirmed` outbox, **before** Kafka offset commit | Reservation `CONFIRMED`, `stock.sold` incremented, `processed_events` committed, `stock.confirmed` in outbox | Redelivered `inventory.confirm.requested` hits `processed_events` (and even direct call sees `CONFIRMED` idempotently). `OutboxRelay` delivers `stock.confirmed` to `checkout` | Stock sold exactly once |
+| 10 | `inventory` reservation already expired/released (or reset to newer `epoch`) before `inventory.confirm.requested` arrives | `reservations.status` is `EXPIRED`/`RELEASED` or `reservation.epoch < stock.epoch` | `confirmReservationTx` refuses to touch stock and emits `inventory.confirm_rejected`; `checkout` moves `PAID → REFUND_PENDING`, emits `refund.requested` → `REFUNDED` | Zero oversell across epochs or outages |
+| 11 | `payment-mock` crashes **after** committing `refunds` + `payment.refunded` outbox, **before** offset commit | Refund recorded (`order_id PK`), `payment.refunded` in `payment-mock` outbox | Redelivered `refund.requested` skipped via `processed_events` / `refunds PK`; `payment-mock` `OutboxRelay` publishes `payment.refunded` to `payment.events` | Single refund; order reaches `REFUNDED` |
+| 12 | `checkout` crashes **after** consuming `stock.confirmed` / `inventory.confirm_rejected` / `payment.refunded` and committing DB, **before** offset commit | New order status, `order_history`, `outbox`, and `processed_events` all committed atomically | Redelivered event skipped via `processed_events` (and conditional `WHERE status = ...` guard); `OutboxRelay` publishes downstream event | Idempotent saga progression |
+| 13 | `notification` crashes **before** or **after** DB commit | Either uncommitted (offset uncommitted) or `processed_events` + `notifications` committed atomically | Consumer retries on restart; `processed_events` + `event_id UNIQUE` guarantee each event is recorded at most once | No lost or duplicate notifications |
+| 14 | `Redis` crashes or loses keys during reserve/release | Postgres holds exact `stock` & `reservations` state | `inventory` treats Redis errors as cache miss and checks Postgres; release writes explicit `'available'` sentinel with new `stock.version` | Redis never grants stock; zero false oversell |
+

@@ -199,9 +199,12 @@ async function reserveWithRetry429(params: {
 
     if (res.status === 429) {
       retries429 += 1;
-      const retryAfterSec = Number.parseFloat(res.headers['retry-after'] ?? '0.05');
-      const delayMs = Math.min(250, Math.max(15, Number.isFinite(retryAfterSec) ? retryAfterSec * 50 : 25));
-      await new Promise((r) => setTimeout(r, delayMs));
+      // Honor the server's Retry-After header (seconds) with small jitter instead of
+      // tight-looping and starving the gateway event loop during bounded-queue shedding.
+      const retryAfterSec = Number.parseFloat(res.headers['retry-after'] ?? '0.2');
+      const baseMs = Number.isFinite(retryAfterSec) ? Math.min(2_000, Math.max(50, retryAfterSec * 1_000)) : 200;
+      const jitterMs = Math.floor(Math.random() * 200);
+      await new Promise((r) => setTimeout(r, baseMs + jitterMs));
       continue;
     }
 
@@ -396,6 +399,15 @@ describe('Phase 2 Inventory & Minimal Gateway (Testcontainers, 2 replicas)', () 
       const replicasHit = new Set(results.map((r) => r.replicaId).filter(Boolean));
 
       expect(peakInFlight).toBe(1000);
+      if (unexpected.length > 0) {
+        console.error('TEST1_DIAGNOSTIC', {
+          succeeded: succeeded.length,
+          soldOut: soldOut.length,
+          unexpected: unexpected.length,
+          inv1: inv1.metrics.snapshot(),
+          inv2: inv2.metrics.snapshot(),
+        });
+      }
       expect(unexpected).toEqual([]);
       expect(succeeded).toHaveLength(100);
       expect(soldOut).toHaveLength(900);

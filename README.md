@@ -46,5 +46,6 @@ pnpm test:1:20x
 ## Current Phase Status
 
 - **Phase 0 & 1:** Monorepo, `@blinkut/shared` (logger, correlation ID, event envelope, advisory-locked outbox relay, idempotent consumer with `onDuplicate` cache-repair hook, JWT/service-token auth, migrations, Redis versioned sold-out Lua scripts), Compose, CI.
-- **Phase 2:** `inventory` (2 replicas, strict reservation-first lock order, epoch isolation, versioned sold-out sentinel, TTL sweeper, invariant auditor, `/api/eval/setup`), minimal `gateway` (2 replicas, JWT auth, raw-body proxy, `correlation_id`, round-robin), 50,000-unit seed script.
+- **Phase 2:** `inventory` (2 replicas, strict reservation-first lock order, epoch isolation, versioned sold-out sentinel, TTL sweeper, invariant auditor, `/api/eval/setup`), minimal `gateway` (2 replicas, JWT auth, raw-body proxy, `correlation_id`, round-robin, bounded upstream queue), 50,000-unit seed script.
   - Note: `POST /api/eval/setup` cannot wait for the `catalog` read model until `catalog` is built in Phase 4.
+- **Phase 3:** `checkout` (deterministic `uuidv5` order IDs, idempotent checkout with non-poisoned `503` + circuit breaker, single-file raw-byte HMAC webhook adapter, 60s timeout sweeper, saga event consumers), `payment-mock` (idempotent charges & refunds, `payment.events` outbox, private service-token admin config with `autoWebhooksEnabled` default `ON`), `notification` (idempotent `checkout.events` consumer), `inventory` command consumer (`inventory.commands`), Tests 3–6, and crash recovery matrix in `docs/DECISIONS.md`.

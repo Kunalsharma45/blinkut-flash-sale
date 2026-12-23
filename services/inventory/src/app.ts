@@ -5,6 +5,7 @@ import { z } from 'zod';
 import {
   AVAILABLE_SENTINEL_TTL_MS,
   CORRELATION_ID_HEADER,
+  IdempotentConsumer,
   OutboxRelay,
   REDIS_KEYS,
   SOLD_OUT_TTL_MS,
@@ -25,6 +26,7 @@ import {
 import { runInvariantAudit } from './auditor.js';
 import type { InventoryConfig } from './config.js';
 import { InventoryMetrics, type ShedCause } from './metrics.js';
+import { confirmReservationTx, releaseReservationTx } from './operations.js';
 import { runSweepBatch } from './sweeper.js';
 
 interface StockRow {
@@ -350,6 +352,68 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
 
   if (relay) {
     await relay.start();
+  }
+
+  const pendingAvailableByEvent = new Map<
+    string,
+    { storeId: string; productId: string; version: number }
+  >();
+
+  const commandConsumer = config.startCommandConsumer
+    ? new IdempotentConsumer({
+        groupId: 'inventory-commands',
+        clientId: `${config.replicaId}-commands`,
+        brokers: config.kafkaBrokers,
+        topics: [TOPICS.INVENTORY_COMMANDS],
+        pool,
+        logger,
+        mode: 'earliest',
+        handler: async ({ client, envelope }) => {
+          if (envelope.type === 'inventory.confirm.requested') {
+            const reservationId = envelope.data['reservation_id'];
+            const orderId = envelope.data['order_id'];
+            if (typeof reservationId !== 'string') {
+              throw new Error('inventory.confirm.requested missing reservation_id');
+            }
+            await confirmReservationTx(client, {
+              reservationId,
+              orderId: typeof orderId === 'string' ? orderId : null,
+              correlationId: envelope.correlation_id,
+              causationId: envelope.event_id,
+            });
+            return;
+          }
+
+          if (envelope.type === 'inventory.release.requested') {
+            const reservationId = envelope.data['reservation_id'];
+            const reason = envelope.data['reason'];
+            if (typeof reservationId !== 'string') {
+              throw new Error('inventory.release.requested missing reservation_id');
+            }
+            const res = await releaseReservationTx(client, {
+              reservationId,
+              reason: typeof reason === 'string' ? reason : 'command_release',
+              correlationId: envelope.correlation_id,
+              causationId: envelope.event_id,
+            });
+            if (res.availableUpdate) {
+              pendingAvailableByEvent.set(envelope.event_id, res.availableUpdate);
+            }
+          }
+        },
+        afterCommit: async ({ envelope }) => {
+          const update = pendingAvailableByEvent.get(envelope.event_id);
+          if (update) {
+            pendingAvailableByEvent.delete(envelope.event_id);
+            await writeSoldOutState(update.storeId, update.productId, 'available', update.version);
+          }
+          relay?.wake();
+        },
+      })
+    : null;
+
+  if (commandConsumer) {
+    await commandConsumer.start();
   }
 
   const app = Fastify({ logger: false });
@@ -703,141 +767,14 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
         (request.headers[CORRELATION_ID_HEADER] as string | undefined) ?? request.correlationId;
 
       try {
-        const result = await withTransaction(pool, async (client) => {
-          // Fix #1 strict lock order: lock reservations FIRST, then stock SECOND.
-          const rRes = await client.query<ReservationRow>(
-            `SELECT id, user_id, store_id, product_id, qty, status, expires_at, order_id, epoch
-             FROM reservations
-             WHERE id = $1
-             FOR UPDATE`,
-            [reservationId],
-          );
-          const reservation = rRes.rows[0];
-          if (!reservation) {
-            return { code: 404, body: { error: 'reservation_not_found' } };
-          }
-          if (reservation.status === 'CONFIRMED') {
-            return {
-              code: 200,
-              body: {
-                reservation_id: reservation.id,
-                order_id: reservation.order_id,
-                status: 'CONFIRMED',
-              },
-            };
-          }
-          if (reservation.status !== 'HELD' && reservation.status !== 'PAYMENT_PENDING') {
-            return {
-              code: 409,
-              body: { error: 'confirm_rejected', status: reservation.status },
-            };
-          }
-
-          const stockRes = await client.query<StockRow>(
-            `SELECT store_id, product_id, name, price_cents, total, available, held, sold, version, epoch
-             FROM stock
-             WHERE store_id = $1 AND product_id = $2
-             FOR UPDATE`,
-            [reservation.store_id, reservation.product_id],
-          );
-          const stock = stockRes.rows[0];
-
-          // Fix #5: never sell stock from an older epoch.
-          if (!stock || stock.epoch !== reservation.epoch) {
-            const rejectedEnv = createEventEnvelope({
-              type: 'inventory.confirm_rejected',
-              correlation_id: correlationId,
-              causation_id: null,
-              key: buildPartitionKey(reservation.store_id, reservation.product_id),
-              aggregate_version: stock ? Number(stock.version) : 0,
-              data: {
-                store_id: reservation.store_id,
-                product_id: reservation.product_id,
-                reservation_id: reservation.id,
-                order_id: orderId ?? reservation.order_id,
-                reason: 'stale_epoch',
-              },
-            });
-            await insertOutboxEvent(client, TOPICS.INVENTORY_EVENTS, rejectedEnv);
-            return { code: 409, body: { error: 'confirm_rejected', reason: 'stale_epoch' } };
-          }
-
-          const casRes = await client.query<ReservationRow>(
-            `UPDATE reservations
-             SET status = 'CONFIRMED',
-                 order_id = COALESCE($2, order_id),
-                 updated_at = now()
-             WHERE id = $1
-               AND status IN ('HELD', 'PAYMENT_PENDING')
-               AND epoch = $3
-               AND expires_at > now()
-             RETURNING id, user_id, store_id, product_id, qty, status, expires_at, order_id, epoch`,
-            [reservation.id, orderId, reservation.epoch],
-          );
-          const confirmed = casRes.rows[0];
-          if (!confirmed) {
-            const rejectedEnv = createEventEnvelope({
-              type: 'inventory.confirm_rejected',
-              correlation_id: correlationId,
-              causation_id: null,
-              key: buildPartitionKey(reservation.store_id, reservation.product_id),
-              aggregate_version: Number(stock.version),
-              data: {
-                store_id: reservation.store_id,
-                product_id: reservation.product_id,
-                reservation_id: reservation.id,
-                order_id: orderId ?? reservation.order_id,
-                reason: 'expired',
-              },
-            });
-            await insertOutboxEvent(client, TOPICS.INVENTORY_EVENTS, rejectedEnv);
-            return { code: 409, body: { error: 'confirm_rejected', reason: 'expired' } };
-          }
-
-          const updatedStockRes = await client.query<StockRow>(
-            `UPDATE stock
-             SET held = held - $1,
-                 sold = sold + $1,
-                 version = version + 1,
-                 updated_at = now()
-             WHERE store_id = $2 AND product_id = $3 AND epoch = $4
-             RETURNING store_id, product_id, name, price_cents, total, available, held, sold, version, epoch`,
-            [confirmed.qty, confirmed.store_id, confirmed.product_id, confirmed.epoch],
-          );
-          const updatedStock = updatedStockRes.rows[0]!;
-          const newVersion = Number(updatedStock.version);
-
-          const env = createEventEnvelope({
-            type: 'stock.confirmed',
-            correlation_id: correlationId,
-            causation_id: null,
-            key: buildPartitionKey(updatedStock.store_id, updatedStock.product_id),
-            aggregate_version: newVersion,
-            data: {
-              store_id: updatedStock.store_id,
-              product_id: updatedStock.product_id,
-              available: updatedStock.available,
-              held: updatedStock.held,
-              sold: updatedStock.sold,
-              total: updatedStock.total,
-              version: newVersion,
-              epoch: Number(updatedStock.epoch),
-              reservation_id: confirmed.id,
-              order_id: confirmed.order_id,
-              qty: confirmed.qty,
-            },
-          });
-          await insertOutboxEvent(client, TOPICS.INVENTORY_EVENTS, env);
-
-          return {
-            code: 200,
-            body: {
-              reservation_id: confirmed.id,
-              order_id: confirmed.order_id,
-              status: 'CONFIRMED',
-            },
-          };
-        });
+        const result = await withTransaction(pool, (client) =>
+          confirmReservationTx(client, {
+            reservationId,
+            orderId,
+            correlationId,
+            causationId: null,
+          }),
+        );
 
         relay?.wake();
         return reply.code(result.code).send(result.body);
@@ -871,105 +808,14 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
         (request.headers[CORRELATION_ID_HEADER] as string | undefined) ?? request.correlationId;
 
       try {
-        const result = await withTransaction(pool, async (client) => {
-          // Fix #1 strict lock order: lock reservations FIRST, then stock SECOND.
-          const rRes = await client.query<ReservationRow>(
-            `SELECT id, user_id, store_id, product_id, qty, status, expires_at, order_id, epoch
-             FROM reservations
-             WHERE id = $1
-             FOR UPDATE`,
-            [reservationId],
-          );
-          const reservation = rRes.rows[0];
-          if (!reservation) {
-            return { code: 404, body: { error: 'reservation_not_found' }, availableUpdate: null };
-          }
-          if (reservation.status === 'RELEASED' || reservation.status === 'EXPIRED') {
-            return {
-              code: 200,
-              body: { reservation_id: reservation.id, status: reservation.status },
-              availableUpdate: null,
-            };
-          }
-          if (reservation.status === 'CONFIRMED') {
-            return {
-              code: 409,
-              body: { error: 'already_confirmed' },
-              availableUpdate: null,
-            };
-          }
-
-          const stockRes = await client.query<StockRow>(
-            `SELECT store_id, product_id, name, price_cents, total, available, held, sold, version, epoch
-             FROM stock
-             WHERE store_id = $1 AND product_id = $2
-             FOR UPDATE`,
-            [reservation.store_id, reservation.product_id],
-          );
-          const stock = stockRes.rows[0];
-
-          // Fix #5: never return stock from an older epoch.
-          if (!stock || stock.epoch !== reservation.epoch) {
-            return {
-              code: 200,
-              body: { reservation_id: reservation.id, status: reservation.status, skipped: 'stale_epoch' },
-              availableUpdate: null,
-            };
-          }
-
-          await client.query(
-            `UPDATE reservations
-             SET status = 'RELEASED', updated_at = now()
-             WHERE id = $1 AND status IN ('HELD', 'PAYMENT_PENDING') AND epoch = $2`,
-            [reservation.id, reservation.epoch],
-          );
-
-          const updatedStockRes = await client.query<StockRow>(
-            `UPDATE stock
-             SET available = available + $1,
-                 held = held - $1,
-                 version = version + 1,
-                 updated_at = now()
-             WHERE store_id = $2 AND product_id = $3 AND epoch = $4
-             RETURNING store_id, product_id, name, price_cents, total, available, held, sold, version, epoch`,
-            [reservation.qty, reservation.store_id, reservation.product_id, reservation.epoch],
-          );
-          const updatedStock = updatedStockRes.rows[0]!;
-          const newVersion = Number(updatedStock.version);
-
-          const env = createEventEnvelope({
-            type: 'stock.released',
-            correlation_id: correlationId,
-            causation_id: null,
-            key: buildPartitionKey(updatedStock.store_id, updatedStock.product_id),
-            aggregate_version: newVersion,
-            data: {
-              store_id: updatedStock.store_id,
-              product_id: updatedStock.product_id,
-              available: updatedStock.available,
-              held: updatedStock.held,
-              sold: updatedStock.sold,
-              total: updatedStock.total,
-              version: newVersion,
-              epoch: Number(updatedStock.epoch),
-              reservation_id: reservation.id,
-              order_id: reservation.order_id,
-              qty: reservation.qty,
-              reason,
-            },
-          });
-          await insertOutboxEvent(client, TOPICS.INVENTORY_EVENTS, env);
-
-          return {
-            code: 200,
-            body: { reservation_id: reservation.id, status: 'RELEASED' },
-            availableUpdate: {
-              storeId: updatedStock.store_id,
-              productId: updatedStock.product_id,
-              version: newVersion,
-            },
-          };
-        });
+        const result = await withTransaction(pool, (client) =>
+          releaseReservationTx(client, {
+            reservationId,
+            reason,
+            correlationId,
+            causationId: null,
+          }),
+        );
 
         if (result.availableUpdate) {
           // Fix #4: explicit versioned 'available' sentinel outside DB tx.
@@ -1171,6 +1017,9 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
       clearInterval(sweeperTimer);
       clearInterval(auditorTimer);
       await app.close();
+      if (commandConsumer) {
+        await commandConsumer.stop();
+      }
       if (relay) {
         await relay.stop();
       }

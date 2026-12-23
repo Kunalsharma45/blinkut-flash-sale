@@ -50,6 +50,7 @@ export interface InventoryConfig {
   sweeperIntervalMs: number;
   auditorIntervalMs: number;
   startRelay?: boolean;
+  startCommandConsumer?: boolean;
 }
 
 export function loadInventoryConfig(
@@ -82,5 +83,6 @@ export function loadInventoryConfig(
     sweeperIntervalMs: env.SWEEPER_INTERVAL_MS,
     auditorIntervalMs: env.AUDITOR_INTERVAL_MS,
     startRelay: true,
+    startCommandConsumer: true,
   };
 }

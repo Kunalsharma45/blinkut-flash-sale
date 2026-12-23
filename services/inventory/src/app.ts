@@ -91,7 +91,10 @@ function createKeyedQueue(waitTimeoutMs: number) {
             if (!currentState.active && currentState.waiters.length === 0) {
               queues.delete(key);
             }
-            reject(new Error('timeout exceeded when trying to connect'));
+            const err = Object.assign(new Error('per-key queue wait timeout'), {
+              shedCause: 'per_key_queue_timeout' as const,
+            });
+            reject(err);
           }, waitTimeoutMs),
         };
         entry.timer.unref?.();
@@ -160,6 +163,10 @@ function createDbSlotQueue(maxSlots: number, waitTimeoutMs: number) {
 }
 
 function classifyContentionError(err: unknown): ShedCause | null {
+  const tagged = (err as { shedCause?: ShedCause })?.shedCause;
+  if (tagged) {
+    return tagged;
+  }
   const code = (err as { code?: string })?.code;
   const msg = err instanceof Error ? err.message : '';
   if (code === '40P01') {
@@ -225,7 +232,7 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
   );
   // Serialize hot-key updates within each replica so Postgres never hits an N-way
   // EvalPlanQual lock convoy on a single stock row (other products stay parallel).
-  const perKeyQueue = createKeyedQueue(config.dbConnectTimeoutMs ?? 2_000);
+  const perKeyQueue = createKeyedQueue(config.dbStatementTimeoutMs ?? 5_000);
 
   const redis = new Redis(config.redisUrl, {
     protocol: 2,

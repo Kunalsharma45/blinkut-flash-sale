@@ -136,4 +136,47 @@ describe('minimal gateway', () => {
       await checkoutMock.close();
     }
   });
+
+  it('bounds the upstream queue and returns 429 with Retry-After on overflow and timeout', async () => {
+    const slowInv = Fastify({ logger: false });
+    slowInv.post('/internal/cart/reserve', async (_req, reply) => {
+      await new Promise((r) => setTimeout(r, 250));
+      return reply.code(200).send({ reservation_id: 'res-slow' });
+    });
+    const slowUrl = await slowInv.listen({ port: 0, host: '127.0.0.1' });
+
+    const gateway = await createGatewayApp({
+      jwtSecret: JWT_SECRET,
+      internalServiceToken: SERVICE_TOKEN,
+      enableEval: false,
+      inventoryUrls: [slowUrl],
+      upstreamMaxSockets: 1,
+      maxInFlightUpstream: 2,
+      upstreamQueueTimeoutMs: 60,
+      logLevel: 'silent',
+    });
+
+    try {
+      const token = await signAccessToken({ userId: 'u-q', secret: JWT_SECRET });
+      const reqs = Array.from({ length: 3 }, () =>
+        gateway.inject({
+          method: 'POST',
+          url: '/api/cart/reserve',
+          headers: { authorization: `Bearer ${token}` },
+          payload: { store_id: 's1', product_id: 'p1', qty: 1 },
+        }),
+      );
+      const responses = await Promise.all(reqs);
+      const statuses = responses.map((r) => r.statusCode).sort((a, b) => a - b);
+
+      // 1 active completes 200, 1 queued exceeds 60ms timeout -> 429, 1 overflows maxTotalInFlight=2 -> 429
+      expect(statuses).toEqual([200, 429, 429]);
+      for (const r of responses.filter((x) => x.statusCode === 429)) {
+        expect(r.headers['retry-after']).toBe('1');
+      }
+    } finally {
+      await gateway.close();
+      await slowInv.close();
+    }
+  });
 });

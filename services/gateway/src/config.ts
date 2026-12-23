@@ -13,6 +13,9 @@ const GatewayEnvSchema = z.object({
   CHECKOUT_URL: z.string().optional(),
   CATALOG_URL: z.string().optional(),
   UPSTREAM_TIMEOUT_MS: positiveIntFromEnv(10_000),
+  GATEWAY_UPSTREAM_MAX_SOCKETS: positiveIntFromEnv(128),
+  GATEWAY_MAX_INFLIGHT_UPSTREAM: positiveIntFromEnv(600),
+  GATEWAY_UPSTREAM_QUEUE_TIMEOUT_MS: positiveIntFromEnv(5_000),
 });
 
 export interface GatewayConfig {
@@ -27,6 +30,9 @@ export interface GatewayConfig {
   checkoutUrl?: string;
   catalogUrl?: string;
   upstreamTimeoutMs?: number;
+  upstreamMaxSockets?: number;
+  maxInFlightUpstream?: number;
+  upstreamQueueTimeoutMs?: number;
 }
 
 export function loadGatewayConfig(
@@ -53,5 +59,8 @@ export function loadGatewayConfig(
     checkoutUrl: env.CHECKOUT_URL ? env.CHECKOUT_URL.replace(/\/+$/, '') : undefined,
     catalogUrl: env.CATALOG_URL ? env.CATALOG_URL.replace(/\/+$/, '') : undefined,
     upstreamTimeoutMs: env.UPSTREAM_TIMEOUT_MS,
+    upstreamMaxSockets: env.GATEWAY_UPSTREAM_MAX_SOCKETS,
+    maxInFlightUpstream: env.GATEWAY_MAX_INFLIGHT_UPSTREAM,
+    upstreamQueueTimeoutMs: env.GATEWAY_UPSTREAM_QUEUE_TIMEOUT_MS,
   };
 }

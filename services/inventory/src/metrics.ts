@@ -9,6 +9,7 @@ export type ReserveOutcome =
 
 export type ShedCause =
   | 'concurrency_gate'
+  | 'per_key_queue_timeout'
   | 'pool_connect_timeout'
   | 'lock_timeout'
   | 'statement_timeout'

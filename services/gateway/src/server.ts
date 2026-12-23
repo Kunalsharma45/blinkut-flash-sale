@@ -20,6 +20,9 @@ async function main(): Promise<void> {
     void shutdown('SIGINT');
   });
 
+  // Keep idle keep-alive sockets open longer than upstream/proxy defaults (5s) to prevent reset races.
+  app.server.keepAliveTimeout = 65_000;
+  app.server.headersTimeout = 66_000;
   await app.listen({ port: config.port, host: config.host, backlog: 4096 });
 }
 

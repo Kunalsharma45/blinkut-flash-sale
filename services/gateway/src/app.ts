@@ -90,6 +90,115 @@ function sendUpstream(params: {
   });
 }
 
+class UpstreamQueueError extends Error {
+  readonly code: 'OVERFLOW' | 'TIMEOUT';
+  constructor(code: 'OVERFLOW' | 'TIMEOUT', message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/**
+ * Bounded per-origin semaphore + total in-flight cap placed directly in front of
+ * Node's http.Agent (`maxSockets`) so requests never pile up inside Agent's
+ * unbounded internal queue. Overflow or queue timeout rejects with UpstreamQueueError
+ * (mapped to HTTP 429 with Retry-After).
+ */
+function createBoundedUpstreamQueue(options: {
+  maxActivePerOrigin: number;
+  maxTotalInFlight: number;
+  queueTimeoutMs: number;
+}) {
+  let totalInFlight = 0;
+  const origins = new Map<
+    string,
+    {
+      active: number;
+      waiters: Array<{
+        resolve: () => void;
+        reject: (err: UpstreamQueueError) => void;
+        timer: ReturnType<typeof setTimeout>;
+      }>;
+    }
+  >();
+
+  return {
+    acquire(origin: string): Promise<void> {
+      if (totalInFlight >= options.maxTotalInFlight) {
+        return Promise.reject(
+          new UpstreamQueueError('OVERFLOW', 'gateway upstream queue full'),
+        );
+      }
+
+      let state = origins.get(origin);
+      if (!state) {
+        state = { active: 0, waiters: [] };
+        origins.set(origin, state);
+      }
+
+      totalInFlight += 1;
+
+      if (state.active < options.maxActivePerOrigin) {
+        state.active += 1;
+        return Promise.resolve();
+      }
+
+      const originState = state;
+      return new Promise<void>((resolve, reject) => {
+        const entry = {
+          resolve,
+          reject,
+          timer: setTimeout(() => {
+            const idx = originState.waiters.indexOf(entry);
+            if (idx >= 0) {
+              originState.waiters.splice(idx, 1);
+              totalInFlight = Math.max(0, totalInFlight - 1);
+            }
+            if (originState.active === 0 && originState.waiters.length === 0) {
+              origins.delete(origin);
+            }
+            reject(
+              new UpstreamQueueError(
+                'TIMEOUT',
+                `gateway upstream queue timeout after ${options.queueTimeoutMs}ms`,
+              ),
+            );
+          }, options.queueTimeoutMs),
+        };
+        entry.timer.unref?.();
+        originState.waiters.push(entry);
+      });
+    },
+    release(origin: string): void {
+      totalInFlight = Math.max(0, totalInFlight - 1);
+      const state = origins.get(origin);
+      if (!state) {
+        return;
+      }
+      const next = state.waiters.shift();
+      if (next) {
+        clearTimeout(next.timer);
+        next.resolve();
+        return;
+      }
+      state.active = Math.max(0, state.active - 1);
+      if (state.active === 0 && state.waiters.length === 0) {
+        origins.delete(origin);
+      }
+    },
+    clearAll(): void {
+      for (const state of origins.values()) {
+        for (const waiter of state.waiters.splice(0)) {
+          clearTimeout(waiter.timer);
+          waiter.reject(new UpstreamQueueError('TIMEOUT', 'gateway shutting down'));
+        }
+      }
+      origins.clear();
+      totalInFlight = 0;
+    },
+  };
+}
+
 /**
  * Minimal gateway (Fix #6): routing, JWT auth, exact raw-body preservation
  * (critical for webhook HMAC verification), and correlation_id propagation.
@@ -99,10 +208,21 @@ export async function createGatewayApp(config: GatewayConfig): Promise<FastifyIn
   const logger = createLogger({ service: 'gateway', level: config.logLevel });
   const app = Fastify({ logger: false, bodyLimit: 1_048_576 });
 
-  // Bounded keep-alive upstream pools prevent SYN-backlog drops under burst traffic.
-  const httpAgent = new HttpAgent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 128 });
-  const httpsAgent = new HttpsAgent({ keepAlive: true, maxSockets: 128, maxFreeSockets: 128 });
+  const maxSockets = config.upstreamMaxSockets ?? 128;
+  const maxTotalInFlight = config.maxInFlightUpstream ?? 600;
+  const queueTimeoutMs = config.upstreamQueueTimeoutMs ?? 5_000;
+
+  // Bounded keep-alive upstream pools + explicit bounded queue with timeout.
+  const httpAgent = new HttpAgent({ keepAlive: true, maxSockets, maxFreeSockets: maxSockets });
+  const httpsAgent = new HttpsAgent({ keepAlive: true, maxSockets, maxFreeSockets: maxSockets });
+  const upstreamQueue = createBoundedUpstreamQueue({
+    maxActivePerOrigin: maxSockets,
+    maxTotalInFlight,
+    queueTimeoutMs,
+  });
+
   app.addHook('onClose', (_instance, done) => {
+    upstreamQueue.clearAll();
     httpAgent.destroy();
     httpsAgent.destroy();
     done();
@@ -174,6 +294,16 @@ export async function createGatewayApp(config: GatewayConfig): Promise<FastifyIn
     const isBodyMethod = request.method !== 'GET' && request.method !== 'HEAD';
     const rawBody = isBodyMethod ? getRawBufferBody(request.body) : undefined;
 
+    const origin = new URL(targetUrl).origin;
+    try {
+      await upstreamQueue.acquire(origin);
+    } catch (err) {
+      const code = err instanceof UpstreamQueueError ? err.code : 'OVERFLOW';
+      logger.warn({ target_url: targetUrl, queue_error: code }, 'gateway_upstream_shed_429');
+      await reply.header('retry-after', '1').code(429).send({ error: 'overloaded' });
+      return;
+    }
+
     try {
       const upstream = await sendUpstream({
         url: targetUrl,
@@ -208,6 +338,8 @@ export async function createGatewayApp(config: GatewayConfig): Promise<FastifyIn
         'gateway_upstream_error',
       );
       await reply.header('retry-after', '1').code(503).send({ error: 'upstream_unavailable' });
+    } finally {
+      upstreamQueue.release(origin);
     }
   }
 

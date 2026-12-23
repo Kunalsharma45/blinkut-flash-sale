@@ -96,12 +96,25 @@ These approved overrides take precedence over anything that conflicts in `docs/S
 - Gateway parses request bodies as raw `Buffer`s so `/api/payments/webhook` forwards exact bytes untouched for HMAC verification in Phase 3, and strips client-supplied internal headers (`x-user-id`, `x-user-role`, `x-service-token`).
 - Both `gateway` and `inventory` listen with `backlog: 4096` (up from Node's default `511`), after Test 1 immediately reproduced `ECONNREFUSED` under a 1,000-request burst on Windows loopback.
 
-### Phase 2 Shedding & Hot-Row Contention Fix (Measured)
-- Baseline measurement on 2 `inventory` replicas (`MAX_CONCURRENT_RESERVES=200`, `DB_POOL_MAX=20`, cold pool, no per-key serializer):
+### Hot-Row Lock-Convoy Stall (`EvalPlanQual`) — Cause and Fix
+- **Symptom:** During Run `15/20` of the 500-concurrent no-retry burst (after pool warmup + DB slot queue were added, before the per-key serializer), requests stalled and returned `429` (`ok=100 409=27 429=373`, `shed_causes={"pool_connect_timeout":370,"statement_timeout":3}`).
+- **Evidence from Postgres logs (no checkpoint near the timestamp):**
+  ```text
+  2026-12-23 12:11:49.306 UTC [1323] ERROR:  canceling statement due to statement timeout
+  2026-12-23 12:11:49.306 UTC [1323] CONTEXT:  while rechecking updated tuple (8,59) in relation "stock"
+  ```
+- **Cause:** With `DB_POOL_MAX=20` across 2 `inventory` replicas (minus 2 headroom connections each = **36** concurrent backends), all 36 backends ran `UPDATE stock` on the **exact same single `(store_id, product_id)` row** simultaneously. Postgres serialized them on that row lock and re-evaluated each tuple (`EvalPlanQual`), creating a 36-way lock convoy until 3 backends exceeded `statement_timeout=5s` and the remaining 370 queued callers hit `pool_connect_timeout=2s`.
+- **Fix:** Added a bounded **per-`(store_id, product_id)` FIFO serializer** inside each `inventory` replica (1 active DB transaction per hot key per replica; 2 updaters total across 2 replicas; other products keep using the remaining pool connections in parallel). Crucially, the Redis `sold_out` flag is written **after releasing the DB connection** (Rule 5) and **before releasing the per-key turn**, so queued sold-out waiters wake up, read Redis `sold_out`, and return `409` in microseconds without touching Postgres.
+- **Measured result:** 500-concurrent no-retry burst went from 19/20 (Run 15 stall) to **20/20** with `ok=100`, `409=400`, `429=0`, `err=0`.
+
+### Gateway Upstream Queue Bounding
+- Node's `http.Agent` (`maxSockets: 128`) maintains an **unbounded** internal `requests` queue once sockets are busy. Placed an explicit bounded per-origin semaphore + total in-flight cap (`GATEWAY_MAX_INFLIGHT_UPSTREAM=600` per replica, `GATEWAY_UPSTREAM_QUEUE_TIMEOUT_MS=5000`) directly in front of `http.Agent` so overflow or queue wait timeout returns `429` with `Retry-After: 1` while a 500-request burst still gets zero `429`s (including during a Postgres background checkpoint).
+- `perKeyQueue` wait timeout is `5000ms` (matching `statement_timeout`, tagged distinctly as `per_key_queue_timeout`), while `DB_CONNECT_TIMEOUT_MS` and `DB_LOCK_TIMEOUT_MS` remain `2000ms`. (During testing with `2000ms` queue timeouts, a concurrent Postgres checkpoint slowed 71 commits past 2s total, shedding `pool_connect_timeout: 248` and `gateway` queue timeout `181` on Run 16/20.)
+
+### Phase 2 Shedding Summary (Measured)
+- Baseline (`MAX_CONCURRENT_RESERVES=200`, `DB_POOL_MAX=20`, cold pool, no per-key serializer):
   - 500-concurrent no-retry burst (`client_peak=500`): shed `40` (`pool_connect_timeout`), `47` (`concurrency_gate`), and `53` (`concurrency_gate`). Zero `lock_timeout`, `statement_timeout`, or `deadlock`.
   - 1,000-concurrent Test 1 (`client_peak=1000`): `0`, `499`, and `538` `concurrency_gate` 429 retries.
-- First fix (pool warmup + bounded DB slot queue + `MAX_CONCURRENT_RESERVES=600` + Redis `sold_out` re-check on wake-up) eliminated `concurrency_gate` shedding, but Run 15/20 hit a 36-way Postgres `EvalPlanQual` lock-convoy stall (`statement_timeout: 3`, `pool_connect_timeout: 370`, `CONTEXT: while rechecking updated tuple (8,59) in relation "stock"`).
-- Final fix added a bounded **per-`(store_id, product_id)` FIFO serializer** inside each `inventory` replica (1 active DB transaction per hot key per replica; other products remain parallel; Redis `sold_out` written outside the DB connection right before releasing the per-key turn so queued sold-out waiters drain in `409` without touching Postgres). Result: `20/20` 500-way no-retry bursts (`429=0`, `err=0`) and `20/20` 1,000-way Test 1 runs (`429_retries=0`, `err=0`, `srv_peak=128+128` via gateway keep-alive pool).
 - Also fixed `docker-compose.yml` Postgres healthcheck to `pg_isready -h 127.0.0.1` so `migrate` never starts against Postgres's temporary initdb Unix socket right before fast shutdown.
 
 ### Clean-Clone Start Script

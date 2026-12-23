@@ -18,6 +18,8 @@ async function main(): Promise<void> {
     void shutdown('SIGINT');
   });
 
+  handle.app.server.keepAliveTimeout = 65_000;
+  handle.app.server.headersTimeout = 66_000;
   await handle.app.listen({ port: config.port, host: config.host, backlog: 4096 });
 }
 

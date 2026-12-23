@@ -1,0 +1,10 @@
+packages:
+  - packages/*
+  - services/*
+minimumReleaseAgeExclude:
+  - '@platformatic/kafka@2.24.0'
+allowBuilds:
+  esbuild: true
+  cpu-features: false
+  protobufjs: false
+  ssh2: false

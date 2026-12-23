@@ -1,0 +1,136 @@
+name: blinkut
+
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:?Set POSTGRES_SUPERUSER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?Set POSTGRES_SUPERUSER_PASSWORD in .env}
+      POSTGRES_DB: postgres
+      INVENTORY_DB_NAME: ${INVENTORY_DB_NAME:-inventory_db}
+      INVENTORY_DB_USER: ${INVENTORY_DB_USER:-inventory_svc}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD:?Set INVENTORY_DB_PASSWORD in .env}
+      CHECKOUT_DB_NAME: ${CHECKOUT_DB_NAME:-checkout_db}
+      CHECKOUT_DB_USER: ${CHECKOUT_DB_USER:-checkout_svc}
+      CHECKOUT_DB_PASSWORD: ${CHECKOUT_DB_PASSWORD:?Set CHECKOUT_DB_PASSWORD in .env}
+      CATALOG_DB_NAME: ${CATALOG_DB_NAME:-catalog_db}
+      CATALOG_DB_USER: ${CATALOG_DB_USER:-catalog_svc}
+      CATALOG_DB_PASSWORD: ${CATALOG_DB_PASSWORD:?Set CATALOG_DB_PASSWORD in .env}
+      PAYMENT_MOCK_DB_NAME: ${PAYMENT_MOCK_DB_NAME:-payment_mock_db}
+      PAYMENT_MOCK_DB_USER: ${PAYMENT_MOCK_DB_USER:-payment_mock_svc}
+      PAYMENT_MOCK_DB_PASSWORD: ${PAYMENT_MOCK_DB_PASSWORD:?Set PAYMENT_MOCK_DB_PASSWORD in .env}
+      NOTIFICATION_DB_NAME: ${NOTIFICATION_DB_NAME:-notification_db}
+      NOTIFICATION_DB_USER: ${NOTIFICATION_DB_USER:-notification_svc}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?Set NOTIFICATION_DB_PASSWORD in .env}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # Postgres 18+ mounts /var/lib/postgresql (not /var/lib/postgresql/data)
+      - pgdata:/var/lib/postgresql
+      - ./deploy/postgres/init-databases.sh:/docker-entrypoint-initdb.d/01-init-databases.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_SUPERUSER} -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+    networks:
+      - blinkut_net
+
+  redis:
+    image: redis:8.12.2-trixie
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+      - --appendonly
+      - "yes"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    networks:
+      - blinkut_net
+
+  redpanda:
+    image: redpandadata/redpanda:v26.3.2
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=768M
+      - --reserve-memory=0M
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr=internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr=internal://redpanda:8082,external://localhost:18082
+      - --rpc-addr=redpanda:33145
+      - --advertise-rpc-addr=redpanda:33145
+    ports:
+      - "19092:19092"
+      - "9644:9644"
+    volumes:
+      - redpandadata:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    networks:
+      - blinkut_net
+
+  redpanda-init:
+    image: redpandadata/redpanda:v26.3.2
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    entrypoint: ["/bin/bash", "/scripts/init-topics.sh"]
+    volumes:
+      - ./deploy/redpanda/init-topics.sh:/scripts/init-topics.sh:ro
+    restart: "no"
+    networks:
+      - blinkut_net
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: migrator
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      INVENTORY_DATABASE_URL: postgres://${INVENTORY_DB_USER:-inventory_svc}:${INVENTORY_DB_PASSWORD}@postgres:5432/${INVENTORY_DB_NAME:-inventory_db}
+      CHECKOUT_DATABASE_URL: postgres://${CHECKOUT_DB_USER:-checkout_svc}:${CHECKOUT_DB_PASSWORD}@postgres:5432/${CHECKOUT_DB_NAME:-checkout_db}
+      CATALOG_DATABASE_URL: postgres://${CATALOG_DB_USER:-catalog_svc}:${CATALOG_DB_PASSWORD}@postgres:5432/${CATALOG_DB_NAME:-catalog_db}
+      PAYMENT_MOCK_DATABASE_URL: postgres://${PAYMENT_MOCK_DB_USER:-payment_mock_svc}:${PAYMENT_MOCK_DB_PASSWORD}@postgres:5432/${PAYMENT_MOCK_DB_NAME:-payment_mock_db}
+      NOTIFICATION_DATABASE_URL: postgres://${NOTIFICATION_DB_USER:-notification_svc}:${NOTIFICATION_DB_PASSWORD}@postgres:5432/${NOTIFICATION_DB_NAME:-notification_db}
+    restart: "no"
+    networks:
+      - blinkut_net
+
+volumes:
+  pgdata:
+  redisdata:
+  redpandadata:
+
+networks:
+  blinkut_net:
+    driver: bridge

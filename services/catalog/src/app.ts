@@ -18,6 +18,7 @@ import { CatalogMetrics } from './metrics.js';
 import {
   STOCK_EVENT_TYPES,
   applyStockEventTx,
+  applyStockEventsBatchTx,
   toProductPublicDto,
   type AppliedCatalogUpdate,
   type ProductPublicDto,
@@ -217,7 +218,42 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
     return refreshStoreCache(storeId);
   }
 
+  async function writeProductCacheBatch(updates: readonly AppliedCatalogUpdate[]): Promise<void> {
+    if (updates.length === 0) {
+      return;
+    }
+    try {
+      const pipe = redis.pipeline();
+      const stores = new Set<string>();
+      for (const u of updates) {
+        pipe.eval(
+          CATALOG_CACHE_WRITE_LUA,
+          1,
+          REDIS_KEYS.catalogProduct(u.storeId, u.productId),
+          JSON.stringify(u.dto),
+          String(u.version),
+          String(jitteredTtlMs()),
+        );
+        stores.add(u.storeId);
+      }
+      for (const storeId of stores) {
+        pipe.del(REDIS_KEYS.catalogStore(storeId));
+      }
+      await pipe.exec();
+    } catch (err) {
+      metrics.recordCacheError();
+      logger.warn(
+        {
+          count: updates.length,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'catalog_redis_batch_write_failed',
+      );
+    }
+  }
+
   const pendingCacheByEvent = new Map<string, AppliedCatalogUpdate>();
+  const pendingBatchUpdates = new Map<string, AppliedCatalogUpdate[]>();
 
   function buildConsumer(): IdempotentConsumer {
     return new IdempotentConsumer({
@@ -228,11 +264,19 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
       pool,
       logger,
       mode: 'earliest',
+      batchSize: 500,
       handler: async ({ client, envelope }) => {
         const applied = await applyStockEventTx(client, envelope);
         if (applied) {
           pendingCacheByEvent.set(envelope.event_id, applied);
         }
+      },
+      batchHandler: async ({ client, partition, items }) => {
+        const updates = await applyStockEventsBatchTx(
+          client,
+          items.map((i) => i.envelope),
+        );
+        pendingBatchUpdates.set(String(partition), updates);
       },
       afterCommit: async ({ envelope }) => {
         const applied = pendingCacheByEvent.get(envelope.event_id);
@@ -241,6 +285,19 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
           await writeProductCache(applied.storeId, applied.productId, applied.dto);
           const lagSec = (Date.now() - Date.parse(envelope.occurred_at)) / 1_000;
           metrics.recordEventApplied(envelope.type, lagSec);
+        }
+      },
+      afterBatchCommit: async ({ partition, items }) => {
+        const updates = pendingBatchUpdates.get(String(partition)) ?? [];
+        pendingBatchUpdates.delete(String(partition));
+        // Update Redis cache FIRST, then record lag (exact event creation -> cache update).
+        await writeProductCacheBatch(updates);
+        const nowMs = Date.now();
+        for (const item of items) {
+          if (STOCK_EVENT_TYPES.has(item.envelope.type)) {
+            const lagSec = (nowMs - Date.parse(item.envelope.occurred_at)) / 1_000;
+            metrics.recordEventApplied(item.envelope.type, lagSec);
+          }
         }
       },
       // Fix #2: On redelivered event already in processed_events, re-run the
@@ -265,6 +322,38 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
         if (row) {
           await writeProductCache(row.store_id, row.product_id, toProductPublicDto(row));
         }
+      },
+      onBatchDuplicates: async ({ items }) => {
+        const pairs = new Map<string, { storeId: string; productId: string }>();
+        for (const item of items) {
+          if (!STOCK_EVENT_TYPES.has(item.envelope.type)) {
+            continue;
+          }
+          const storeId = item.envelope.data['store_id'];
+          const productId = item.envelope.data['product_id'];
+          if (typeof storeId === 'string' && typeof productId === 'string') {
+            pairs.set(`${storeId}:${productId}`, { storeId, productId });
+          }
+        }
+        if (pairs.size === 0) {
+          return;
+        }
+        const list = [...pairs.values()];
+        const res = await pool.query<ProductReadRow>(
+          `SELECT p.store_id, p.product_id, p.name, p.price_cents, p.available, p.sold_out, p.version, p.epoch, p.updated_at
+           FROM products_read_model p
+           JOIN UNNEST($1::text[], $2::text[]) AS k(store_id, product_id)
+             ON p.store_id = k.store_id AND p.product_id = k.product_id`,
+          [list.map((x) => x.storeId), list.map((x) => x.productId)],
+        );
+        await writeProductCacheBatch(
+          res.rows.map((row) => ({
+            storeId: row.store_id,
+            productId: row.product_id,
+            version: Number(row.version),
+            dto: toProductPublicDto(row),
+          })),
+        );
       },
       onDlq: () => {
         metrics.recordDlq();

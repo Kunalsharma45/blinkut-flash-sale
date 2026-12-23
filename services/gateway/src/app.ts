@@ -247,7 +247,7 @@ export async function createGatewayApp(config: GatewayConfig): Promise<FastifyIn
         : [];
   const pickCatalog = catalogTargets.length > 0 ? createRoundRobinPicker(catalogTargets) : null;
   const openApiPath = config.openApiPath ?? resolve(process.cwd(), 'docs/openapi.yaml');
-  const timeoutMs = config.upstreamTimeoutMs ?? 10_000;
+  const timeoutMs = config.upstreamTimeoutMs ?? 15_000;
   const jwtAuth = createJwtAuthPreHandler({ secret: config.jwtSecret });
 
   registerHealthRoutes(app, {

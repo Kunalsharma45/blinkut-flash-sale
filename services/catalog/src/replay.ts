@@ -10,7 +10,7 @@ import {
   withTransaction,
   type PgPool,
 } from '@blinkut/shared';
-import { applyStockEventTx, toProductPublicDto, type ProductReadRow } from './readModel.js';
+import { applyStockEventsBatchTx, toProductPublicDto, type ProductReadRow } from './readModel.js';
 
 export interface ReplayCatalogOptions {
   pool: PgPool;
@@ -128,11 +128,11 @@ export async function replayCatalogFromOffsetZero(
             [eventIds, topics, types],
           );
           const insertedSet = new Set(ins.rows.map((r) => r.event_id));
-          for (const item of current) {
-            if (!insertedSet.has(item.envelope.event_id)) {
-              continue;
-            }
-            await applyStockEventTx(client, item.envelope);
+          const freshEnvelopes = current
+            .filter((item) => insertedSet.has(item.envelope.event_id))
+            .map((item) => item.envelope);
+          if (freshEnvelopes.length > 0) {
+            await applyStockEventsBatchTx(client, freshEnvelopes);
           }
         });
         replayedEvents += current.length;

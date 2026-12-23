@@ -3,6 +3,7 @@ import {
   Producer,
   stringDeserializers,
   stringSerializers,
+  type MessagesBatch,
   type MessagesStream,
 } from '@platformatic/kafka';
 import type { Logger } from 'pino';
@@ -27,6 +28,28 @@ export interface ConsumerPostCommitContext {
   headers: Record<string, string>;
 }
 
+export interface ConsumerBatchContext {
+  client: PgPoolClient;
+  topic: string;
+  partition: number;
+  /** Newly inserted (non-duplicate) messages in exact partition offset order. */
+  items: Array<{
+    envelope: EventEnvelope;
+    offset: bigint;
+    headers: Record<string, string>;
+  }>;
+}
+
+export interface ConsumerBatchPostCommitContext {
+  topic: string;
+  partition: number;
+  items: Array<{
+    envelope: EventEnvelope;
+    offset: bigint;
+    headers: Record<string, string>;
+  }>;
+}
+
 export interface IdempotentConsumerOptions {
   groupId: string;
   clientId?: string;
@@ -35,21 +58,37 @@ export interface IdempotentConsumerOptions {
   pool: PgPool;
   logger: Logger;
   mode?: 'earliest' | 'latest' | 'committed';
+  /** Maximum messages fetched and committed per partition batch. Defaults to 200. */
+  batchSize?: number;
   maxAttempts?: number;
   baseBackoffMs?: number;
   maxBackoffMs?: number;
   handler: (ctx: ConsumerMessageContext) => Promise<void>;
+  /**
+   * Optional high-throughput batch handler called inside the SAME transaction as
+   * the bulk `UNNEST` `processed_events` insert. If it throws, the batch rolls
+   * back and automatically falls back to per-message retries + DLQ isolation.
+   */
+  batchHandler?: (ctx: ConsumerBatchContext) => Promise<void>;
   /**
    * Called OUTSIDE the DB transaction after a fresh commit and before committing
    * the Kafka offset (e.g., version-guarded Redis cache update).
    */
   afterCommit?: (ctx: ConsumerPostCommitContext) => Promise<void>;
   /**
+   * Optional batched post-commit hook (runs BEFORE `batch.commit()`).
+   */
+  afterBatchCommit?: (ctx: ConsumerBatchPostCommitContext) => Promise<void>;
+  /**
    * Fix #2: Called OUTSIDE the DB transaction when event_id is already in
    * processed_events, BEFORE committing the Kafka offset. Lets Catalog repair
    * stale Redis cache entries after a crash between DB commit and cache update.
    */
   onDuplicate?: (ctx: ConsumerPostCommitContext) => Promise<void>;
+  /**
+   * Optional batched duplicate hook (runs BEFORE `batch.commit()`).
+   */
+  onBatchDuplicates?: (ctx: ConsumerBatchPostCommitContext) => Promise<void>;
   onDlq?: (topic: string, reason: string) => void;
 }
 
@@ -69,24 +108,34 @@ async function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Idempotent Kafka consumer with manual offset commit, transactional
- * `processed_events` deduplication, `onDuplicate` cache-repair hook (Fix #2),
- * exponential backoff retries, and dead-letter queue (`<topic>.dlq`) routing.
+ * High-throughput idempotent Kafka consumer with batched consumption per partition,
+ * bulk `UNNEST` `processed_events` deduplication, exact per-key offset ordering,
+ * commit-after-processing (`autocommit: false`), `onDuplicate` cache repair (Fix #2),
+ * and automatic per-message fallback with exponential backoff + `<topic>.dlq`
+ * routing if any message in a batch fails.
  */
 export class IdempotentConsumer {
   private readonly options: IdempotentConsumerOptions;
+  private readonly batchSize: number;
   private readonly maxAttempts: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
 
   private consumer: Consumer<string, string, string, string> | null = null;
   private dlqProducer: Producer<string, string, string, string> | null = null;
-  private stream: MessagesStream<string, string, string, string> | null = null;
+  private stream: MessagesStream<
+    string,
+    string,
+    string,
+    string,
+    MessagesBatch<string, string, string, string>
+  > | null = null;
   private running = false;
   private loopPromise: Promise<void> | null = null;
 
   constructor(options: IdempotentConsumerOptions) {
     this.options = options;
+    this.batchSize = Math.max(1, options.batchSize ?? 200);
     this.maxAttempts = options.maxAttempts ?? 5;
     this.baseBackoffMs = options.baseBackoffMs ?? 200;
     this.maxBackoffMs = options.maxBackoffMs ?? 5_000;
@@ -105,6 +154,7 @@ export class IdempotentConsumer {
       bootstrapBrokers: this.options.brokers,
       deserializers: stringDeserializers,
       autocommit: false,
+      maxWaitTime: 50,
     });
 
     this.dlqProducer = new Producer<string, string, string, string>({
@@ -113,12 +163,16 @@ export class IdempotentConsumer {
       serializers: stringSerializers,
       autocreateTopics: false,
       acks: -1,
+      timeout: 3_000,
+      retries: 1,
+      retryDelay: 250,
     });
 
     this.stream = await this.consumer.consume({
       topics: this.options.topics,
       mode: this.options.mode ?? 'earliest',
       autocommit: false,
+      batch: this.batchSize,
     });
 
     this.loopPromise = this.consumeLoop(this.stream);
@@ -248,53 +302,219 @@ export class IdempotentConsumer {
     }
   }
 
-  private async consumeLoop(
-    stream: MessagesStream<string, string, string, string>,
-  ): Promise<void> {
+  private async processBatchFastPath(
+    batch: MessagesBatch<string, string, string, string>,
+  ): Promise<{ ok: boolean; attemptedEventIds: Set<string> }> {
+    const attemptedEventIds = new Set<string>();
+    const parsedItems: Array<{
+      envelope: EventEnvelope;
+      offset: bigint;
+      headers: Record<string, string>;
+    }> = [];
+
+    for (const message of batch.messages) {
+      const rawValue = message.value ?? '';
+      try {
+        const envelope = parseEventEnvelope(rawValue);
+        parsedItems.push({
+          envelope,
+          offset: message.offset,
+          headers: headersMapToRecord(message.headers),
+        });
+      } catch {
+        // Invalid envelope in batch -> fall back to per-message so only the bad message hits DLQ.
+        return { ok: false, attemptedEventIds };
+      }
+    }
+
+    if (parsedItems.length === 0) {
+      return { ok: true, attemptedEventIds };
+    }
+
+    // Fast path: 1 Postgres tx for the entire partition batch (keeps offset order).
+    let freshItems: typeof parsedItems = [];
+    let duplicateItems: typeof parsedItems = [];
     try {
-      for await (const message of stream) {
-        if (!this.running) {
-          break;
+      await withTransaction(this.options.pool, async (client) => {
+        const ins = await client.query<{ event_id: string }>(
+          `INSERT INTO processed_events (event_id, topic, event_type)
+           SELECT * FROM UNNEST($1::uuid[], $2::text[], $3::text[])
+           ON CONFLICT (event_id) DO NOTHING
+           RETURNING event_id`,
+          [
+            parsedItems.map((p) => p.envelope.event_id),
+            parsedItems.map(() => batch.topic),
+            parsedItems.map((p) => p.envelope.type),
+          ],
+        );
+        const insertedSet = new Set(ins.rows.map((r) => r.event_id));
+        const seenInBatch = new Set<string>();
+        const localFresh: typeof parsedItems = [];
+        const localDups: typeof parsedItems = [];
+
+        for (const item of parsedItems) {
+          const id = item.envelope.event_id;
+          if (insertedSet.has(id) && !seenInBatch.has(id)) {
+            seenInBatch.add(id);
+            localFresh.push(item);
+          } else {
+            localDups.push(item);
+          }
         }
 
-        const headers = headersMapToRecord(message.headers);
-        const rawValue = message.value ?? '';
-        const key = message.key ?? '';
-        let envelope: EventEnvelope;
+        if (localFresh.length > 0) {
+          if (this.options.batchHandler) {
+            for (const item of localFresh) {
+              attemptedEventIds.add(item.envelope.event_id);
+            }
+            await this.options.batchHandler({
+              client,
+              topic: batch.topic,
+              partition: batch.partition,
+              items: localFresh,
+            });
+          } else {
+            for (const item of localFresh) {
+              attemptedEventIds.add(item.envelope.event_id);
+              await runWithCorrelationId(item.envelope.correlation_id, () =>
+                this.options.handler({
+                  client,
+                  envelope: item.envelope,
+                  topic: batch.topic,
+                  partition: batch.partition,
+                  offset: item.offset,
+                  headers: item.headers,
+                }),
+              );
+            }
+          }
+        }
 
-        try {
-          envelope = parseEventEnvelope(rawValue);
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : 'invalid event envelope';
-          this.options.logger.error(
-            {
-              topic: message.topic,
-              partition: message.partition,
-              offset: message.offset.toString(),
-              reason,
-            },
-            'consumer_invalid_envelope_dlq',
-          );
-          await this.publishToDlq({
-            sourceTopic: message.topic,
-            partition: message.partition,
-            offset: message.offset,
-            key,
-            rawValue,
-            reason,
-            attempts: 1,
-            headers,
+        freshItems = localFresh;
+        duplicateItems = localDups;
+      });
+    } catch (err) {
+      this.options.logger.warn(
+        {
+          topic: batch.topic,
+          partition: batch.partition,
+          batch_size: batch.messages.length,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'consumer_batch_fallback_to_single',
+      );
+      return { ok: false, attemptedEventIds };
+    }
+
+    if (duplicateItems.length > 0) {
+      if (this.options.onBatchDuplicates) {
+        await this.options.onBatchDuplicates({
+          topic: batch.topic,
+          partition: batch.partition,
+          items: duplicateItems,
+        });
+      } else if (this.options.onDuplicate) {
+        for (const dup of duplicateItems) {
+          await this.options.onDuplicate({
+            envelope: dup.envelope,
+            topic: batch.topic,
+            partition: batch.partition,
+            offset: dup.offset,
+            headers: dup.headers,
           });
-          // Must call commit() directly on the message instance, never destructured.
-          await message.commit();
-          continue;
         }
+      }
+      this.options.logger.info(
+        {
+          topic: batch.topic,
+          partition: batch.partition,
+          duplicate_count: duplicateItems.length,
+        },
+        'consumer_duplicate_batch',
+      );
+    }
 
-        await runWithCorrelationId(envelope.correlation_id, async () => {
-          let lastError: unknown;
-          let succeeded = false;
+    if (freshItems.length > 0) {
+      if (this.options.afterBatchCommit) {
+        await this.options.afterBatchCommit({
+          topic: batch.topic,
+          partition: batch.partition,
+          items: freshItems,
+        });
+      } else if (this.options.afterCommit) {
+        for (const item of freshItems) {
+          await this.options.afterCommit({
+            envelope: item.envelope,
+            topic: batch.topic,
+            partition: batch.partition,
+            offset: item.offset,
+            headers: item.headers,
+          });
+        }
+      }
+    }
 
-          for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
+    return { ok: true, attemptedEventIds };
+  }
+
+  private async processBatchFallbackPerMessage(
+    batch: MessagesBatch<string, string, string, string>,
+    alreadyAttempted: Set<string>,
+  ): Promise<void> {
+    for (const message of batch.messages) {
+      if (!this.running) {
+        break;
+      }
+
+      const headers = headersMapToRecord(message.headers);
+      const rawValue = message.value ?? '';
+      const key = message.key ?? '';
+      let envelope: EventEnvelope;
+
+      try {
+        envelope = parseEventEnvelope(rawValue);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'invalid event envelope';
+        this.options.logger.error(
+          {
+            topic: message.topic,
+            partition: message.partition,
+            offset: message.offset.toString(),
+            reason,
+          },
+          'consumer_invalid_envelope_dlq',
+        );
+        await this.publishToDlq({
+          sourceTopic: message.topic,
+          partition: message.partition,
+          offset: message.offset,
+          key,
+          rawValue,
+          reason,
+          attempts: 1,
+          headers,
+        });
+        await message.commit();
+        continue;
+      }
+
+      await runWithCorrelationId(envelope.correlation_id, async () => {
+        // Count the failed batch fast-path execution as attempt 1 so total handler
+        // invocations never exceed `maxAttempts`.
+        const startAttempt = alreadyAttempted.has(envelope.event_id) ? 2 : 1;
+        let lastError: unknown;
+        let succeeded = false;
+
+        if (startAttempt === 2 && this.maxAttempts < 2) {
+          lastError = new Error('batch attempt failed');
+        } else {
+          if (startAttempt === 2 && this.running) {
+            const exp = Math.min(this.maxBackoffMs, this.baseBackoffMs);
+            const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(exp * 0.2)));
+            await sleep(exp + jitter);
+          }
+
+          for (let attempt = startAttempt; attempt <= this.maxAttempts; attempt += 1) {
             try {
               await this.processEnvelope(
                 envelope,
@@ -325,37 +545,66 @@ export class IdempotentConsumer {
               }
             }
           }
+        }
 
-          if (!succeeded && this.running) {
-            const reason = lastError instanceof Error ? lastError.message : String(lastError);
-            this.options.logger.error(
-              {
-                event_id: envelope.event_id,
-                event_type: envelope.type,
-                topic: message.topic,
-                partition: message.partition,
-                offset: message.offset.toString(),
-                attempts: this.maxAttempts,
-                reason,
-              },
-              'consumer_dlq_routed',
-            );
-            await this.publishToDlq({
-              sourceTopic: message.topic,
+        if (!succeeded && this.running) {
+          const reason = lastError instanceof Error ? lastError.message : String(lastError);
+          this.options.logger.error(
+            {
+              event_id: envelope.event_id,
+              event_type: envelope.type,
+              topic: message.topic,
               partition: message.partition,
-              offset: message.offset,
-              key,
-              rawValue,
-              reason,
+              offset: message.offset.toString(),
               attempts: this.maxAttempts,
-              headers,
-            });
-          }
+              reason,
+            },
+            'consumer_dlq_routed',
+          );
+          await this.publishToDlq({
+            sourceTopic: message.topic,
+            partition: message.partition,
+            offset: message.offset,
+            key,
+            rawValue,
+            reason,
+            attempts: this.maxAttempts,
+            headers,
+          });
+        }
 
-          if (this.running || succeeded) {
-            await message.commit();
-          }
-        });
+        if (this.running || succeeded) {
+          await message.commit();
+        }
+      });
+    }
+  }
+
+  private async consumeLoop(
+    stream: MessagesStream<
+      string,
+      string,
+      string,
+      string,
+      MessagesBatch<string, string, string, string>
+    >,
+  ): Promise<void> {
+    try {
+      for await (const batch of stream) {
+        if (!this.running) {
+          break;
+        }
+        if (batch.messages.length === 0) {
+          continue;
+        }
+
+        const fast = await this.processBatchFastPath(batch);
+        if (fast.ok) {
+          // Must call commit() directly on the batch instance, never destructured.
+          await batch.commit();
+        } else {
+          await this.processBatchFallbackPerMessage(batch, fast.attemptedEventIds);
+        }
       }
     } catch (err) {
       if (this.running) {

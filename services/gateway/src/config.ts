@@ -14,7 +14,7 @@ const GatewayEnvSchema = z.object({
   CATALOG_URL: z.string().optional(),
   CATALOG_URLS: z.string().optional(),
   OPENAPI_PATH: z.string().optional(),
-  UPSTREAM_TIMEOUT_MS: positiveIntFromEnv(10_000),
+  UPSTREAM_TIMEOUT_MS: positiveIntFromEnv(15_000),
   GATEWAY_UPSTREAM_MAX_SOCKETS: positiveIntFromEnv(128),
   GATEWAY_MAX_INFLIGHT_UPSTREAM: positiveIntFromEnv(600),
   GATEWAY_UPSTREAM_QUEUE_TIMEOUT_MS: positiveIntFromEnv(5_000),

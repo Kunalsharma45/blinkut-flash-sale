@@ -1,5 +1,5 @@
 const LAG_BUCKETS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10] as const;
-const MAX_LAG_SAMPLES = 2_000;
+const MAX_LAG_SAMPLES = 50_000;
 
 export class CatalogMetrics {
   readonly replicaId: string;

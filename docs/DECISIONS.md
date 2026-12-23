@@ -190,3 +190,21 @@ These approved overrides take precedence over anything that conflicts in `docs/S
 - All 16 event types (including `payment.void.requested`) have Draft 2020-12 JSON Schemas in `docs/events/` referencing `envelope.schema.json`, validated with `ajv@8.20.0` + `ajv-formats@3.0.1` in unit tests.
 - OpenAPI 3.1 contract lives in `docs/openapi.yaml` and is served by `gateway` at `/openapi.yaml` with a self-contained zero-CDN HTML viewer at `/docs`.
 
+### Consumer & Relay Throughput Fix (Before / After Profiling)
+- **Bottleneck (1,000 events, 20 hot keys, 3 partitions, real Testcontainers):**
+  - Outbox relay (`batch=100`): `668ms` (`1,497 eps` — `select 66ms`, `kafka_send 536ms`, `update 66ms`).
+  - Baseline sequential consumer: `10,267ms` (`97 eps` — `fetch 70ms`, `db_tx 6,381ms` [62%], `redis_pipe 1,350ms` [13%], `kafka_commit 2,349ms` [23%]).
+  - Batched `200` (row-by-row inside tx): `1,579ms` (`633 eps` — `db_tx 1,505ms`, `redis_pipe 7ms`, `kafka_commit 13ms`).
+  - Batched `200` + bulk `UNNEST` upsert: **`149ms`** (`6,711 eps` — `db_tx 92ms`, `redis_pipe 10ms`, `kafka_commit 14ms`).
+- **Fix applied (all invariants preserved):**
+  - `IdempotentConsumer` now consumes in partition-ordered batches (`consume({ batch: 200 })`, `batchSize: 500` in `catalog`), executes one bulk `UNNEST` `processed_events` insert + handler/batchHandler per partition batch transaction, runs post-commit / Fix #2 `onBatchDuplicates` Redis pipelines **outside** the DB tx, and calls `batch.commit()` strictly afterwards.
+  - On any parse error or batch exception, the transaction rolls back and falls back to per-message retry/DLQ isolation; `attemptedEventIds` counts the failed batch attempt so total invocations never exceed `maxAttempts`.
+  - `catalog` coalesces multiple updates for the same `(store_id, product_id)` within a batch to the highest `version` (preserving `stock.seeded` `name`/`price_cents`) in a single bulk `UNNEST` upsert (`applyStockEventsBatchTx`), and records `read_model_lag_seconds` strictly **after** `redis.pipeline().exec()` completes.
+  - `OutboxRelay` default `batchSize` increased from `100` → `500`.
+  - `gateway` default `UPSTREAM_TIMEOUT_MS` raised from `10_000ms` → `15_000ms` (> `inventory`'s `EVAL_CATALOG_WAIT_TIMEOUT_MS=10_000ms`), so `eval/setup` returns `inventory`'s `504` on timeout instead of gateway `503`.
+  - `payment-mock` webhook worker drains due `pending_webhooks` rows with `16` concurrent slots (`FOR UPDATE SKIP LOCKED` lease, HTTP outside DB tx). Note: on a single-node Testcontainers host sharing 1 Postgres & 1 inventory replica, `16` concurrent workers increased contention on the single hot stock row vs sequential (`83.4s` vs `59.7s` for 2,000 checkouts to `CONFIRMED`, `0` `503` retries); benchmark concurrency again on multi-CPU Linux in Phase 6.
+- **Measured results:**
+  - `catalog.test.ts` Test 9 (`10,006` rows): `live_catalog_sync_ms` **`80,403ms` → `3,073ms`** (`2,038–4,119ms` across runs); `replay_ms` **`15,808ms` → `9,275ms`** (`7,535–9,587ms`).
+  - `throughput.test.ts` P1 (`50,000` events, 60% across 20 hot keys at `2,460 eps` sustained): `total_drain_ms = 20,469ms`, `p50 = 0.102s`, **`p95 = 0.217s`**, `max = 0.437s` (all 20 hot keys verified in Postgres + Redis).
+  - `throughput.test.ts` P2 (`eval/setup` through `gateway` during 5,000-event backlog): **`503` (`10,089ms`) → `200` (`8,735ms`; `3,901–8,735ms` across runs)**.
+

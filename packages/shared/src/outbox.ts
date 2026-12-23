@@ -98,7 +98,7 @@ export class OutboxRelay {
     this.clientId = options.clientId ?? `${options.serviceName}-outbox-relay`;
     this.lockKey = deriveAdvisoryLockKey(`outbox-relay:${options.lockName ?? options.serviceName}`);
     this.pollIntervalMs = options.pollIntervalMs ?? 100;
-    this.batchSize = options.batchSize ?? 100;
+    this.batchSize = options.batchSize ?? 500;
     this.maxBackoffMs = options.maxBackoffMs ?? 5_000;
     this.logger = options.logger;
     this.onPublished = options.onPublished;

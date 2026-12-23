@@ -204,6 +204,7 @@ export async function createPaymentMockApp(
   }
 
   let activeWorkerPromise: Promise<void> | null = null;
+  const WEBHOOK_WORKER_CONCURRENCY = 16;
 
   function triggerWebhookWorker(): void {
     if (closing || workerRunning || !runtimeConfig.autoWebhooksEnabled) {
@@ -212,13 +213,18 @@ export async function createPaymentMockApp(
     workerRunning = true;
     activeWorkerPromise = (async () => {
       try {
-        while (!closing && runtimeConfig.autoWebhooksEnabled) {
-          const claimed = await claimOneDueWebhook();
-          if (!claimed) {
-            break;
+        const runSlot = async (): Promise<void> => {
+          while (!closing && runtimeConfig.autoWebhooksEnabled) {
+            const claimed = await claimOneDueWebhook();
+            if (!claimed) {
+              break;
+            }
+            await deliverClaimedWebhook(claimed);
           }
-          await deliverClaimedWebhook(claimed);
-        }
+        };
+        await Promise.all(
+          Array.from({ length: WEBHOOK_WORKER_CONCURRENCY }, () => runSlot()),
+        );
       } catch (err) {
         if (!closing) {
           logger.error(

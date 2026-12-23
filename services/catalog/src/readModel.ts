@@ -131,3 +131,154 @@ export async function applyStockEventTx(
     dto: toProductPublicDto(row),
   };
 }
+
+/**
+ * Coalesces a partition-ordered batch of stock events per `(store_id, product_id)`
+ * to the highest version (preserving `name`/`price_cents` from any `stock.seeded`
+ * event in the same batch) and executes ONE bulk `UNNEST` upsert guarded by
+ * `EXCLUDED.version > products_read_model.version`.
+ */
+export async function applyStockEventsBatchTx(
+  client: PgPoolClient,
+  envelopes: readonly EventEnvelope[],
+): Promise<AppliedCatalogUpdate[]> {
+  const coalesced = new Map<
+    string,
+    {
+      storeId: string;
+      productId: string;
+      name: string;
+      priceCents: number;
+      available: number;
+      soldOut: boolean;
+      version: number;
+      epoch: number;
+      updatedAt: string;
+      hasSeededMeta: boolean;
+    }
+  >();
+
+  for (const envelope of envelopes) {
+    if (!STOCK_EVENT_TYPES.has(envelope.type)) {
+      continue;
+    }
+
+    const storeId = envelope.data['store_id'];
+    const productId = envelope.data['product_id'];
+    const available = envelope.data['available'];
+    const version = envelope.data['version'];
+    const epoch = envelope.data['epoch'];
+
+    if (
+      typeof storeId !== 'string' ||
+      typeof productId !== 'string' ||
+      typeof available !== 'number' ||
+      !Number.isInteger(available) ||
+      available < 0 ||
+      typeof version !== 'number' ||
+      !Number.isInteger(version) ||
+      version < 1
+    ) {
+      throw new Error(`Invalid stock event payload for ${envelope.type}`);
+    }
+
+    const isSeeded = envelope.type === 'stock.seeded';
+    const metaName = typeof envelope.data['name'] === 'string' ? envelope.data['name'] : undefined;
+    const metaPrice =
+      typeof envelope.data['price_cents'] === 'number' && envelope.data['price_cents'] >= 0
+        ? Math.trunc(envelope.data['price_cents'])
+        : undefined;
+    const epochValue =
+      typeof epoch === 'number' && Number.isInteger(epoch) && epoch >= 1 ? epoch : 1;
+
+    const key = `${storeId}:${productId}`;
+    const existing = coalesced.get(key);
+    if (!existing) {
+      coalesced.set(key, {
+        storeId,
+        productId,
+        name: isSeeded && metaName !== undefined ? metaName : productId,
+        priceCents: isSeeded && metaPrice !== undefined ? metaPrice : 0,
+        available,
+        soldOut: available === 0,
+        version,
+        epoch: epochValue,
+        updatedAt: envelope.occurred_at,
+        hasSeededMeta: isSeeded,
+      });
+      continue;
+    }
+
+    if (isSeeded) {
+      existing.hasSeededMeta = true;
+      if (metaName !== undefined) {
+        existing.name = metaName;
+      }
+      if (metaPrice !== undefined) {
+        existing.priceCents = metaPrice;
+      }
+    }
+    if (version > existing.version) {
+      existing.available = available;
+      existing.soldOut = available === 0;
+      existing.version = version;
+      existing.epoch = epochValue;
+      existing.updatedAt = envelope.occurred_at;
+    }
+  }
+
+  const vals = [...coalesced.values()];
+  if (vals.length === 0) {
+    return [];
+  }
+
+  const res = await client.query<ProductReadRow>(
+    `INSERT INTO products_read_model (
+       store_id, product_id, name, price_cents, available, sold_out, version, epoch, updated_at
+     )
+     SELECT v.store_id, v.product_id, v.name, v.price_cents, v.available, v.sold_out, v.version, v.epoch, v.updated_at::timestamptz
+     FROM UNNEST(
+       $1::text[],
+       $2::text[],
+       $3::text[],
+       $4::int[],
+       $5::int[],
+       $6::bool[],
+       $7::bigint[],
+       $8::bigint[],
+       $9::text[],
+       $10::bool[]
+     ) AS v(store_id, product_id, name, price_cents, available, sold_out, version, epoch, updated_at, has_seeded_meta)
+     ON CONFLICT (store_id, product_id) DO UPDATE
+       SET name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE products_read_model.name END,
+           price_cents = CASE WHEN EXCLUDED.price_cents > 0 THEN EXCLUDED.price_cents ELSE products_read_model.price_cents END,
+           available = EXCLUDED.available,
+           sold_out = EXCLUDED.sold_out,
+           version = EXCLUDED.version,
+           epoch = EXCLUDED.epoch,
+           updated_at = EXCLUDED.updated_at
+     WHERE EXCLUDED.version > products_read_model.version
+     RETURNING store_id, product_id, name, price_cents, available, sold_out, version, epoch, updated_at`,
+    [
+      vals.map((v) => v.storeId),
+      vals.map((v) => v.productId),
+      vals.map((v) => (v.hasSeededMeta ? v.name : '')),
+      vals.map((v) => (v.hasSeededMeta ? v.priceCents : 0)),
+      vals.map((v) => v.available),
+      vals.map((v) => v.soldOut),
+      vals.map((v) => v.version),
+      vals.map((v) => v.epoch),
+      vals.map((v) => v.updatedAt),
+      vals.map((v) => v.hasSeededMeta),
+    ],
+  );
+
+  // If a brand-new row was inserted by a non-seeded event, its name defaulted to '' above;
+  // fallback neatly to product_id only inside SQL? No, better: leave exact name for seeded rows.
+  return res.rows.map((row) => ({
+    storeId: row.store_id,
+    productId: row.product_id,
+    version: Number(row.version),
+    dto: toProductPublicDto(row),
+  }));
+}

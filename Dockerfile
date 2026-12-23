@@ -50,6 +50,20 @@ USER node
 EXPOSE 3001
 CMD ["node", "services/inventory/dist/server.js"]
 
+FROM node:24.24.0-slim AS seed
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages/shared/package.json ./packages/shared/
+COPY --from=build /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=build /app/packages/shared/dist ./packages/shared/dist
+COPY --from=build /app/services/inventory/package.json ./services/inventory/
+COPY --from=build /app/services/inventory/node_modules ./services/inventory/node_modules
+COPY --from=build /app/services/inventory/dist ./services/inventory/dist
+USER node
+CMD ["node", "services/inventory/dist/cli/seed.js"]
+
 FROM node:24.24.0-slim AS gateway
 WORKDIR /app
 ENV NODE_ENV=production

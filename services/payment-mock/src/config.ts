@@ -39,6 +39,7 @@ const PaymentMockEnvSchema = z.object({
   PAYMENT_MOCK_DUPLICATE_RATE: unitRateFromEnv(0),
   PAYMENT_MOCK_DROPPED_RATE: unitRateFromEnv(0),
   PAYMENT_MOCK_AUTO_WEBHOOKS: booleanFromEnv(true),
+  PAYMENT_MOCK_WEBHOOK_POLL_INTERVAL_MS: positiveIntFromEnv(100),
   DB_POOL_MAX: positiveIntFromEnv(10),
 });
 
@@ -57,6 +58,7 @@ export interface PaymentMockConfig {
   duplicateRate: number;
   droppedRate: number;
   autoWebhooksEnabled: boolean;
+  webhookPollIntervalMs?: number;
   dbPoolMax: number;
   startRelay?: boolean;
   startConsumer?: boolean;
@@ -88,6 +90,7 @@ export function loadPaymentMockConfig(
     duplicateRate: env.PAYMENT_MOCK_DUPLICATE_RATE,
     droppedRate: env.PAYMENT_MOCK_DROPPED_RATE,
     autoWebhooksEnabled: env.PAYMENT_MOCK_AUTO_WEBHOOKS,
+    webhookPollIntervalMs: env.PAYMENT_MOCK_WEBHOOK_POLL_INTERVAL_MS,
     dbPoolMax: env.DB_POOL_MAX,
     startRelay: true,
     startConsumer: true,

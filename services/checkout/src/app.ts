@@ -211,6 +211,27 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
         },
       });
       await insertOutboxEvent(client, TOPICS.INVENTORY_COMMANDS, releaseEnv);
+
+      // Void/refund command via outbox: if payment-mock already charged this order
+      // (lost webhook), it refunds once; if not charged yet, it tombstones VOIDED
+      // so a delayed payment.requested refuses to charge later.
+      const voidEnv = createEventEnvelope({
+        type: 'payment.void.requested',
+        correlation_id: order.correlation_id,
+        causation_id: cancelledEnv.event_id,
+        key,
+        aggregate_version: newVersion,
+        data: {
+          order_id: order.id,
+          user_id: order.user_id,
+          reservation_id: order.reservation_id,
+          store_id: order.store_id,
+          product_id: order.product_id,
+          qty: order.qty,
+          reason: 'payment_timeout',
+        },
+      });
+      await insertOutboxEvent(client, TOPICS.PAYMENT_COMMANDS, voidEnv);
       return true;
     });
 
@@ -407,18 +428,28 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
             [orderId],
           );
           const order = orderRes.rows[0];
-          if (!order || order.status !== 'REFUND_PENDING') {
+          if (
+            !order ||
+            (order.status !== 'REFUND_PENDING' && order.status !== 'CANCELLED')
+          ) {
             return;
           }
 
+          const fromStatus = order.status;
           const upd = await client.query<{ version: string }>(
             `UPDATE orders
              SET status = 'REFUNDED',
+                 payment_id = COALESCE($2, payment_id),
                  version = version + 1,
                  updated_at = now()
-             WHERE id = $1 AND status = 'REFUND_PENDING'
+             WHERE id = $1 AND status IN ('REFUND_PENDING', 'CANCELLED')
              RETURNING version`,
-            [order.id],
+            [
+              order.id,
+              typeof envelope.data['payment_id'] === 'string'
+                ? envelope.data['payment_id']
+                : null,
+            ],
           );
           if (upd.rowCount === 0) {
             return;
@@ -427,8 +458,8 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
 
           await client.query(
             `INSERT INTO order_history (order_id, from_status, to_status, reason, correlation_id)
-             VALUES ($1, 'REFUND_PENDING', 'REFUNDED', 'payment_refunded', $2)`,
-            [order.id, order.correlation_id],
+             VALUES ($1, $2, 'REFUNDED', 'payment_refunded', $3)`,
+            [order.id, fromStatus, order.correlation_id],
           );
 
           const refundedEnv = createEventEnvelope({
@@ -566,6 +597,12 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
 
     const existingRes = await lookupReservationOrderConflict(userId, reservationId);
     if (existingRes) {
+      // Re-check idempotency key after seeing an order row so a concurrent identical
+      // checkout that committed between the two reads replays 200 instead of 409.
+      const racedIdem = await lookupIdempotency(userId, idempotencyKey, requestHash);
+      if (racedIdem) {
+        return reply.code(racedIdem.code).send(racedIdem.body);
+      }
       return reply.code(existingRes.code).send(existingRes.body);
     }
 

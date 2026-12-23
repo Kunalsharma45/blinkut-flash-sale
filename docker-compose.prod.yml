@@ -1,0 +1,49 @@
+# Production / single-VM overlay for docker-compose.yml.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tools run --rm seed
+#
+# Uses Compose `ports: !override` so only gateway-1/gateway-2 bind loopback ports
+# for Caddy/nginx TLS termination, and Postgres/Redis/Redpanda/inventory expose no host ports.
+
+services:
+  postgres:
+    ports: !override []
+
+  redis:
+    ports: !override []
+
+  redpanda:
+    ports: !override []
+
+  inventory-1:
+    ports: !override []
+
+  inventory-2:
+    ports: !override []
+
+  gateway-1:
+    ports: !override
+      - "127.0.0.1:3000:3000"
+
+  gateway-2:
+    ports: !override
+      - "127.0.0.1:3002:3000"
+
+  seed:
+    profiles: ["tools"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: seed
+    restart: "no"
+    environment:
+      NODE_ENV: production
+      INVENTORY_DATABASE_URL: postgres://${INVENTORY_DB_USER:-inventory_svc}:${INVENTORY_DB_PASSWORD}@postgres:5432/${INVENTORY_DB_NAME:-inventory_db}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - blinkut_net

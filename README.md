@@ -27,6 +27,12 @@ pnpm seed
 
 Pass `-- --reset` to reset stock with incremented `version` and `epoch`.
 
+With the production overlay (no host port required on Postgres):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tools run --rm seed
+```
+
 ## Tests & Checks
 
 ```bash

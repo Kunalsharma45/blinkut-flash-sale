@@ -1,6 +1,6 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { Admin } from '@platformatic/kafka';
+import { Admin, Producer, stringSerializers } from '@platformatic/kafka';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { RedisContainer, type StartedRedisContainer } from '@testcontainers/redis';
 import { RedpandaContainer, type StartedRedpandaContainer } from '@testcontainers/redpanda';
@@ -9,6 +9,9 @@ import {
   ALL_DLQ_TOPICS,
   ALL_TOPICS,
   SERVICE_TOKEN_HEADER,
+  TOPICS,
+  buildPartitionKey,
+  createEventEnvelope,
   createPgPool,
   runMigrations,
   uuidv5,
@@ -548,7 +551,11 @@ describe('Phase 3 Checkout Saga, Payment Mock & Notification (Tests 3-6)', () =>
     await waitFor(async () => {
       const o = await getOrder(token, orderId);
       const s = await getStock('t6bc-store', 't6bc-prod');
-      return o.body.status === 'CANCELLED' && s.available === 2 && s.held === 0 ? true : false;
+      return (o.body.status === 'CANCELLED' || o.body.status === 'REFUNDED') &&
+        s.available === 2 &&
+        s.held === 0
+        ? true
+        : false;
     });
 
     // Now late payment.succeeded arrives -> MUST refund via payment.events, NEVER sell stock
@@ -690,5 +697,267 @@ describe('Phase 3 Checkout Saga, Payment Mock & Notification (Tests 3-6)', () =>
     const body = (await okRes.json()) as { id: string; status: string };
     expect(body.id).toBe(uuidv5(reservationId, ORDER_NAMESPACE));
     expect(body.status).toBe('PENDING_PAYMENT');
+  });
+
+  it('Test 6e: timeout cancel refunds an already-charged order with lost webhook and late success creates only one refund', async () => {
+    const prevCfgRes = await fetch(`${paymentMockUrl}/admin/config`, {
+      headers: { [SERVICE_TOKEN_HEADER]: SERVICE_TOKEN },
+    });
+    const prevCfg = (await prevCfgRes.json()) as Record<string, unknown>;
+
+    try {
+      const cfgRes = await fetch(`${paymentMockUrl}/admin/config`, {
+        method: 'PUT',
+        headers: svcHeaders,
+        body: JSON.stringify({
+          autoWebhooksEnabled: true,
+          delayMinMs: 60_000,
+          delayMaxMs: 60_000,
+          failureRate: 0,
+          droppedRate: 0,
+        }),
+      });
+      expect(cfgRes.status).toBe(200);
+
+      const { users, reservationId } = await setupAndReserve('t6e-store', 't6e-prod', 2, 1);
+      const token = users[0]!.token;
+
+      const co = await fetch(`${gatewayUrl}/api/checkout`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+          'idempotency-key': 't6e-key',
+        },
+        body: JSON.stringify({ reservation_id: reservationId }),
+      });
+      expect(co.status).toBe(200);
+      const { id: orderId } = (await co.json()) as { id: string };
+
+      // Wait until payment-mock committed the SUCCEEDED charge (webhook still pending/undelivered).
+      await waitFor(async () => {
+        const c = await paymentMock.pool.query<{ status: string }>(
+          'SELECT status FROM charges WHERE order_id = $1',
+          [orderId],
+        );
+        return c.rows[0]?.status === 'SUCCEEDED' ? true : false;
+      });
+
+      // Trigger timeout cancel while the webhook is still lost/undelivered.
+      await checkout.pool.query(
+        "UPDATE orders SET payment_deadline_at = now() - interval '1 second' WHERE id = $1",
+        [orderId],
+      );
+
+      // Timeout cancel must emit void/refund command -> payment-mock refunds -> order becomes REFUNDED.
+      await waitFor(async () => {
+        const o = await getOrder(token, orderId);
+        const s = await getStock('t6e-store', 't6e-prod');
+        return o.body.status === 'REFUNDED' && s.available === 2 && s.held === 0 && s.sold === 0
+          ? true
+          : false;
+      });
+
+      // Now a late payment.succeeded webhook arrives -> must NOT create a second refund.
+      const rawBody = JSON.stringify({
+        event_id: `evt-late-t6e-${randomUUID()}`,
+        type: 'payment.succeeded',
+        order_id: orderId,
+        payment_id: 'pay-late-t6e',
+        created_at: new Date().toISOString(),
+      });
+      const wh = await fetch(`${gatewayUrl}/api/payments/webhook`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-signature': signWebhook(rawBody, WEBHOOK_SECRET) },
+        body: rawBody,
+      });
+      expect(wh.status).toBe(200);
+
+      // Allow consumer turn to run if anything were mistakenly emitted.
+      await new Promise((r) => setTimeout(r, 400));
+
+      const refunds = await paymentMock.pool.query<{ cnt: string }>(
+        'SELECT COUNT(*)::text AS cnt FROM refunds WHERE order_id = $1',
+        [orderId],
+      );
+      expect(refunds.rows[0]?.cnt).toBe('1');
+
+      const refundedHistory = await checkout.pool.query<{ cnt: string }>(
+        "SELECT COUNT(*)::text AS cnt FROM order_history WHERE order_id = $1 AND to_status = 'REFUNDED'",
+        [orderId],
+      );
+      expect(refundedHistory.rows[0]?.cnt).toBe('1');
+
+      const finalOrder = await getOrder(token, orderId);
+      expect(finalOrder.body.status).toBe('REFUNDED');
+    } finally {
+      await fetch(`${paymentMockUrl}/admin/config`, {
+        method: 'PUT',
+        headers: svcHeaders,
+        body: JSON.stringify(prevCfg),
+      });
+    }
+  });
+
+  it('Test 6f: payment-mock refuses to charge later when void arrives before payment.requested', async () => {
+    const orderId = randomUUID();
+    const reservationId = randomUUID();
+    const key = buildPartitionKey('t6f-store', 't6f-prod');
+
+    const producer = new Producer<string, string, string, string>({
+      clientId: 'saga-test-void-order',
+      bootstrapBrokers: [redpandaContainer.getBootstrapServers()],
+      serializers: stringSerializers,
+      autocreateTopics: false,
+      acks: -1,
+    });
+
+    try {
+      const voidEnv = createEventEnvelope({
+        type: 'payment.void.requested',
+        correlation_id: `corr-${orderId}`,
+        causation_id: null,
+        key,
+        aggregate_version: 2,
+        data: {
+          order_id: orderId,
+          user_id: 'u-t6f',
+          reservation_id: reservationId,
+          store_id: 't6f-store',
+          product_id: 't6f-prod',
+          qty: 1,
+          reason: 'payment_timeout',
+        },
+      });
+      await producer.send({
+        messages: [{ topic: TOPICS.PAYMENT_COMMANDS, key, value: JSON.stringify(voidEnv) }],
+      });
+
+      await waitFor(async () => {
+        const c = await paymentMock.pool.query<{ status: string }>(
+          'SELECT status FROM charges WHERE order_id = $1',
+          [orderId],
+        );
+        return c.rows[0]?.status === 'VOIDED' ? true : false;
+      }, 8_000);
+
+      // Delayed payment.requested arrives after void -> must NOT charge or enqueue webhook.
+      const payEnv = createEventEnvelope({
+        type: 'payment.requested',
+        correlation_id: `corr-${orderId}`,
+        causation_id: null,
+        key,
+        aggregate_version: 1,
+        data: {
+          order_id: orderId,
+          user_id: 'u-t6f',
+          reservation_id: reservationId,
+          store_id: 't6f-store',
+          product_id: 't6f-prod',
+          qty: 1,
+        },
+      });
+      await producer.send({
+        messages: [{ topic: TOPICS.PAYMENT_COMMANDS, key, value: JSON.stringify(payEnv) }],
+      });
+
+      await new Promise((r) => setTimeout(r, 400));
+
+      const charge = await paymentMock.pool.query<{ status: string }>(
+        'SELECT status FROM charges WHERE order_id = $1',
+        [orderId],
+      );
+      expect(charge.rows[0]?.status).toBe('VOIDED');
+
+      const refunds = await paymentMock.pool.query<{ cnt: string }>(
+        'SELECT COUNT(*)::text AS cnt FROM refunds WHERE order_id = $1',
+        [orderId],
+      );
+      expect(refunds.rows[0]?.cnt).toBe('0');
+
+      const pendingWh = await paymentMock.pool.query<{ cnt: string }>(
+        'SELECT COUNT(*)::text AS cnt FROM pending_webhooks WHERE order_id = $1',
+        [orderId],
+      );
+      expect(pendingWh.rows[0]?.cnt).toBe('0');
+    } finally {
+      await producer.close(true);
+    }
+  });
+
+  it('Test 6g: pending webhook delivery is persisted in DB and survives payment-mock restart', async () => {
+    await fetch(`${paymentMockUrl}/admin/config`, {
+      method: 'PUT',
+      headers: svcHeaders,
+      body: JSON.stringify({
+        autoWebhooksEnabled: true,
+        delayMinMs: 60_000,
+        delayMaxMs: 60_000,
+        failureRate: 0,
+        droppedRate: 0,
+      }),
+    });
+
+    const { users, reservationId } = await setupAndReserve('t6g-store', 't6g-prod', 2, 1);
+    const token = users[0]!.token;
+
+    const co = await fetch(`${gatewayUrl}/api/checkout`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+        'idempotency-key': 't6g-key',
+      },
+      body: JSON.stringify({ reservation_id: reservationId }),
+    });
+    expect(co.status).toBe(200);
+    const { id: orderId } = (await co.json()) as { id: string };
+
+    // Confirm pending webhook row is durably persisted in payment_mock_db.
+    await waitFor(async () => {
+      const r = await paymentMock.pool.query<{ status: string }>(
+        'SELECT status FROM pending_webhooks WHERE order_id = $1',
+        [orderId],
+      );
+      return r.rows[0]?.status === 'PENDING' ? true : false;
+    }, 8_000);
+
+    // Stop payment-mock completely (kills all in-memory timers).
+    await paymentMock.close();
+
+    // Restart payment-mock on the same DB with short delay config (simulating fresh process).
+    paymentMock = await createPaymentMockApp({
+      port: 0,
+      host: '127.0.0.1',
+      logLevel: 'silent',
+      databaseUrl: makeDbUrl('payment_mock_db'),
+      kafkaBrokers: [redpandaContainer.getBootstrapServers()],
+      webhookUrl: `${gatewayUrl}/api/payments/webhook`,
+      paymentWebhookSecret: WEBHOOK_SECRET,
+      internalServiceToken: SERVICE_TOKEN,
+      delayMinMs: 50,
+      delayMaxMs: 100,
+      failureRate: 0,
+      duplicateRate: 0,
+      droppedRate: 0,
+      autoWebhooksEnabled: true,
+      dbPoolMax: 10,
+    });
+    paymentMockUrl = await paymentMock.app.listen({ port: 0, host: '127.0.0.1' });
+
+    // Advance next_attempt_at so the restarted worker delivers immediately instead of waiting 60s.
+    await paymentMock.pool.query(
+      "UPDATE pending_webhooks SET next_attempt_at = now() - interval '1 second' WHERE order_id = $1",
+      [orderId],
+    );
+
+    await waitFor(async () => {
+      const o = await getOrder(token, orderId);
+      const wh = await paymentMock.pool.query<{ status: string }>(
+        'SELECT status FROM pending_webhooks WHERE order_id = $1',
+        [orderId],
+      );
+      return o.body.status === 'CONFIRMED' && wh.rows[0]?.status === 'DELIVERED' ? true : false;
+    });
   });
 });

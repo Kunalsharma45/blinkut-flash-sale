@@ -1,5 +1,34 @@
 name: blinkut
 
+x-inventory-env: &inventory-env
+  NODE_ENV: production
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  PORT: "3001"
+  HOST: 0.0.0.0
+  INVENTORY_DATABASE_URL: postgres://${INVENTORY_DB_USER:-inventory_svc}:${INVENTORY_DB_PASSWORD}@postgres:5432/${INVENTORY_DB_NAME:-inventory_db}
+  REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+  KAFKA_BROKERS: redpanda:9092
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+  INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Set INTERNAL_SERVICE_TOKEN in .env}
+  ENABLE_EVAL: ${ENABLE_EVAL:-false}
+  EVAL_MAX_STOCK: ${EVAL_MAX_STOCK:-1000000}
+  EVAL_MAX_USERS: ${EVAL_MAX_USERS:-5000}
+  MAX_RESERVE_QTY: ${MAX_RESERVE_QTY:-10}
+  RESERVATION_TTL_SECONDS: ${RESERVATION_TTL_SECONDS:-120}
+  INVENTORY_SAFETY_DEADLINE_SECONDS: ${INVENTORY_SAFETY_DEADLINE_SECONDS:-180}
+  DB_POOL_MAX: ${INVENTORY_DB_POOL_MAX:-20}
+  MAX_CONCURRENT_RESERVES: ${MAX_CONCURRENT_RESERVES:-200}
+
+x-gateway-env: &gateway-env
+  NODE_ENV: production
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  PORT: "3000"
+  HOST: 0.0.0.0
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+  INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Set INTERNAL_SERVICE_TOKEN in .env}
+  ENABLE_EVAL: ${ENABLE_EVAL:-false}
+  INVENTORY_URLS: http://inventory-1:3001,http://inventory-2:3001
+
 services:
   postgres:
     image: postgres:18.7-alpine
@@ -123,6 +152,116 @@ services:
       PAYMENT_MOCK_DATABASE_URL: postgres://${PAYMENT_MOCK_DB_USER:-payment_mock_svc}:${PAYMENT_MOCK_DB_PASSWORD}@postgres:5432/${PAYMENT_MOCK_DB_NAME:-payment_mock_db}
       NOTIFICATION_DATABASE_URL: postgres://${NOTIFICATION_DB_USER:-notification_svc}:${NOTIFICATION_DB_PASSWORD}@postgres:5432/${NOTIFICATION_DB_NAME:-notification_db}
     restart: "no"
+    networks:
+      - blinkut_net
+
+  inventory-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: inventory
+    restart: unless-stopped
+    environment:
+      <<: *inventory-env
+      REPLICA_ID: inventory-1
+    ports:
+      - "127.0.0.1:3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+    networks:
+      - blinkut_net
+
+  inventory-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: inventory
+    restart: unless-stopped
+    environment:
+      <<: *inventory-env
+      REPLICA_ID: inventory-2
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+    networks:
+      - blinkut_net
+
+  gateway-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: gateway
+    restart: unless-stopped
+    environment:
+      <<: *gateway-env
+      REPLICA_ID: gateway-1
+    ports:
+      - "3000:3000"
+    depends_on:
+      inventory-1:
+        condition: service_healthy
+      inventory-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    networks:
+      - blinkut_net
+
+  gateway-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: gateway
+    restart: unless-stopped
+    environment:
+      <<: *gateway-env
+      REPLICA_ID: gateway-2
+    ports:
+      - "3002:3000"
+    depends_on:
+      inventory-1:
+        condition: service_healthy
+      inventory-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
     networks:
       - blinkut_net
 

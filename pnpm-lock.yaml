@@ -247,6 +247,49 @@ importers:
         specifier: 8.23.1
         version: 8.23.1
 
+  services/gateway:
+    dependencies:
+      '@blinkut/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      fastify:
+        specifier: 5.12.10
+        version: 5.12.10
+      pino:
+        specifier: 10.4.0
+        version: 10.4.0
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+
+  services/inventory:
+    dependencies:
+      '@blinkut/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      fastify:
+        specifier: 5.12.10
+        version: 5.12.10
+      ioredis:
+        specifier: 6.2.0
+        version: 6.2.0
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
+      pino:
+        specifier: 10.4.0
+        version: 10.4.0
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@platformatic/kafka':
+        specifier: 2.24.0
+        version: 2.24.0
+      '@types/pg':
+        specifier: 8.23.1
+        version: 8.23.1
+
 packages:
 
   '@balena/dockerignore@1.0.2':

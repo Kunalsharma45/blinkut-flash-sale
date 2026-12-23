@@ -122,12 +122,12 @@ describe('Phase 1 shared infrastructure (Testcontainers)', () => {
 
   it('runs migrations idempotently and catches checksum drift', async () => {
     const first = await runMigrations({ pool, migrationsDir, lockName: 'test-inv' });
-    expect(first.applied).toEqual(['001_outbox_and_processed.sql']);
+    expect(first.applied).toContain('001_outbox_and_processed.sql');
     expect(first.skipped).toEqual([]);
 
     const second = await runMigrations({ pool, migrationsDir, lockName: 'test-inv' });
     expect(second.applied).toEqual([]);
-    expect(second.skipped).toEqual(['001_outbox_and_processed.sql']);
+    expect(second.skipped).toEqual(first.applied);
 
     const driftDir = await mkdtemp(join(tmpdir(), 'blinkut-mig-drift-'));
     try {

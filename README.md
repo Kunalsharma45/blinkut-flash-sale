@@ -1,1 +1,50 @@
 # blinkut-flash-sale
+
+Festival flash-sale core for **Blinkut**: zero-oversell inventory (PostgreSQL authority), transactional outbox + Redpanda, idempotent consumers, saga checkout (Phase 3), CQRS catalog read model (Phase 4), spike protection & observability (Phase 5+).
+
+## One-Command Start (from a clean clone)
+
+Requires Docker (running) and Node.js `24.x`:
+
+```bash
+node scripts/start.mjs
+```
+
+This creates `.env` from `.env.example` if missing, builds and starts Postgres 18, Redis 8, Redpanda v26.3.2, runs one-shot topic init + isolated per-service DB migrations, starts 2 `inventory` replicas and 2 `gateway` replicas, and waits until every service is healthy (avoiding Compose v5's `--wait` error on `restart: "no"` one-shot services).
+
+- Gateway 1: `http://localhost:3000`
+- Gateway 2: `http://localhost:3002`
+- Stop stack: `docker compose down` (add `-v` to wipe volumes)
+
+## Seed Data
+
+Creates 500 dark stores (`store-001`..`store-500`), 20 hot products (`prod-01`..`prod-20`), and **50,000 total units** (5 units per store-product pair), idempotently:
+
+```bash
+pnpm install
+pnpm seed
+```
+
+Pass `-- --reset` to reset stock with incremented `version` and `epoch`.
+
+## Tests & Checks
+
+```bash
+pnpm typecheck
+pnpm lint
+pnpm build
+pnpm test              # unit tests
+pnpm test:integration  # Testcontainers (real Postgres 18, Redis 8, Redpanda)
+```
+
+To run Test 1 twenty times consecutively against the live Compose stack (requires `ENABLE_EVAL=true` in `.env` when starting the stack):
+
+```bash
+pnpm test:1:20x
+```
+
+## Current Phase Status
+
+- **Phase 0 & 1:** Monorepo, `@blinkut/shared` (logger, correlation ID, event envelope, advisory-locked outbox relay, idempotent consumer with `onDuplicate` cache-repair hook, JWT/service-token auth, migrations, Redis versioned sold-out Lua scripts), Compose, CI.
+- **Phase 2:** `inventory` (2 replicas, strict reservation-first lock order, epoch isolation, versioned sold-out sentinel, TTL sweeper, invariant auditor, `/api/eval/setup`), minimal `gateway` (2 replicas, JWT auth, raw-body proxy, `correlation_id`, round-robin), 50,000-unit seed script.
+  - Note: `POST /api/eval/setup` cannot wait for the `catalog` read model until `catalog` is built in Phase 4.

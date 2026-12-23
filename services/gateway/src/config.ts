@@ -1,0 +1,57 @@
+import { z } from 'zod';
+import { booleanFromEnv, nonEmptySecret, parseEnv, positiveIntFromEnv } from '@blinkut/shared';
+
+const GatewayEnvSchema = z.object({
+  PORT: positiveIntFromEnv(3000),
+  HOST: z.string().default('0.0.0.0'),
+  REPLICA_ID: z.string().min(1).default('gateway-1'),
+  LOG_LEVEL: z.string().default('info'),
+  JWT_SECRET: nonEmptySecret(16),
+  INTERNAL_SERVICE_TOKEN: nonEmptySecret(16),
+  ENABLE_EVAL: booleanFromEnv(false),
+  INVENTORY_URLS: z.string().min(1),
+  CHECKOUT_URL: z.string().optional(),
+  CATALOG_URL: z.string().optional(),
+  UPSTREAM_TIMEOUT_MS: positiveIntFromEnv(10_000),
+});
+
+export interface GatewayConfig {
+  port: number;
+  host: string;
+  replicaId?: string;
+  logLevel: string;
+  jwtSecret: string;
+  internalServiceToken: string;
+  enableEval: boolean;
+  inventoryUrls: string[];
+  checkoutUrl?: string;
+  catalogUrl?: string;
+  upstreamTimeoutMs?: number;
+}
+
+export function loadGatewayConfig(
+  source: Record<string, string | undefined> = process.env,
+): GatewayConfig {
+  const env = parseEnv(GatewayEnvSchema, source);
+  const inventoryUrls = env.INVENTORY_URLS.split(',')
+    .map((u) => u.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  if (inventoryUrls.length === 0) {
+    throw new Error('INVENTORY_URLS must contain at least one URL');
+  }
+
+  return {
+    port: env.PORT,
+    host: env.HOST,
+    replicaId: env.REPLICA_ID,
+    logLevel: env.LOG_LEVEL,
+    jwtSecret: env.JWT_SECRET,
+    internalServiceToken: env.INTERNAL_SERVICE_TOKEN,
+    enableEval: env.ENABLE_EVAL,
+    inventoryUrls,
+    checkoutUrl: env.CHECKOUT_URL ? env.CHECKOUT_URL.replace(/\/+$/, '') : undefined,
+    catalogUrl: env.CATALOG_URL ? env.CATALOG_URL.replace(/\/+$/, '') : undefined,
+    upstreamTimeoutMs: env.UPSTREAM_TIMEOUT_MS,
+  };
+}

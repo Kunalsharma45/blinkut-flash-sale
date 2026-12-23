@@ -82,5 +82,21 @@ These approved overrides take precedence over anything that conflicts in `docs/S
 - Every HTTP request gets or keeps a validated `x-correlation-id` header stored in Node `AsyncLocalStorage`, automatically attached to pino JSON logs (`correlation_id`, `service`, `route`, `status`, `duration_ms`), outbound HTTP calls, outbox rows, and Kafka event envelopes.
 - Secrets (`authorization`, `x-service-token`, `x-signature`, `cookie`, tokens, passwords) are redacted at the pino logger level.
 
+## Phase 2 Inventory & Minimal Gateway Decisions
+
+### `eval/setup` Read-Model Wait Deferred to Phase 4
+- `POST /api/eval/setup` currently resets stock (monotonic `version` and `epoch`), expires old active reservations, inserts `stock.seeded` into `outbox`, updates Redis sold-out state, clears the waiting-room key, and returns JWTs — **it does NOT wait for `catalog`'s read model yet**, because `catalog` is built in Phase 4. The synchronous wait (checking `catalog` via internal HTTP endpoint, never reading catalog's DB) will be added in Phase 4.
+
+### Lock Ordering Across All Inventory Paths
+- `confirm`, `release`, `begin-payment`, `expiry sweeper` (`FOR UPDATE SKIP LOCKED`), `eval/setup`, and `seed --reset` ALL lock `reservations` rows first (in deterministic `id` order when multiple) and `stock` second. `reserve` locks `stock` and inserts a brand-new `reservations` row. This eliminates the AB-BA deadlock cycle verified by Test 2b (`deadlocks_total = 0`).
+
+### Minimal Gateway & Replica Load Balancing
+- Explicit `inventory-1` and `inventory-2` services sit behind `gateway-1` and `gateway-2`, with round-robin routing over `INVENTORY_URLS` so Node's HTTP keep-alive pool distributes load across both replicas instead of pinning to one IP.
+- Gateway parses request bodies as raw `Buffer`s so `/api/payments/webhook` forwards exact bytes untouched for HMAC verification in Phase 3, and strips client-supplied internal headers (`x-user-id`, `x-user-role`, `x-service-token`).
+- Both `gateway` and `inventory` listen with `backlog: 4096` (up from Node's default `511`), after Test 1 immediately reproduced `ECONNREFUSED` under a 1,000-request burst on Windows loopback.
+
+### Clean-Clone Start Script
+- Docker Compose v5.5.1 `--wait` returns exit code `1` when one-shot `restart: "no"` services (`migrate`, `redpanda-init`) exit `0` during the wait loop. `scripts/start.mjs` (`node scripts/start.mjs` / `pnpm up`) copies `.env.example` to `.env` if absent, runs `docker compose up -d --build`, and waits cleanly until one-shot jobs exit `0` and all running services report `healthy`.
+
 ### Secrets Hygiene
 - `.env` is gitignored. `.env.example` contains only local-development placeholder values (`replace-with-...`), never the live deployment webhook secret (that stays strictly in untracked `.env` / deployment secrets).

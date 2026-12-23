@@ -8,6 +8,7 @@
     "packages/*/src/**/*.ts",
     "packages/*/tests/**/*.ts",
     "services/*/src/**/*.ts",
-    "services/*/tests/**/*.ts"
+    "services/*/tests/**/*.ts",
+    "scripts/**/*.ts"
   ]
 }

@@ -26,7 +26,7 @@ These approved decisions from `docs/DECISIONS.md` override anything that conflic
 10. **HTTP status codes:** Return `200` for `POST /api/cart/reserve`, `POST /api/checkout`, and `POST /api/eval/setup`.
 11. **Auth boundaries:** `GET /api/stores/:storeId/products` is public; reserve, checkout, and orders require a Bearer JWT.
 12. **Products response shape:** `{"store_id": string, "products": [{"product_id": string, "name": string, "price_cents": number, "available": number, "sold_out": boolean, "version": number, "updated_at": string}]}`.
-13. **Eval setup limits:** Unauthenticated behind `ENABLE_EVAL=true`, with configurable upper limits (`EVAL_MAX_STOCK`, `EVAL_MAX_USERS`).
+13. **Eval setup limits:** Unauthenticated behind `ENABLE_EVAL=true`, with configurable upper limits (`EVAL_MAX_STOCK`, `EVAL_MAX_USERS`). Read-model wait is added in Phase 4 once `catalog` exists.
 14. **Refund completion event:** Add a `payment.events` topic for `payment.refunded`, published through `payment-mock`'s outbox.
 15. **Automatic webhook toggle:** Add an admin toggle for `payment-mock` automatic webhooks, default `ON`.
 16. **Project name:** Blinkut.

@@ -15,6 +15,10 @@
     "test:integration": "vitest run --project integration",
     "test:all": "vitest run",
     "migrate": "node packages/shared/dist/cli/migrate.js",
+    "seed": "tsx scripts/seed.ts",
+    "up": "node scripts/start.mjs",
+    "down": "docker compose down",
+    "test:1:20x": "node scripts/run-test1-20x.mjs",
     "clean": "pnpm -r clean"
   },
   "devDependencies": {

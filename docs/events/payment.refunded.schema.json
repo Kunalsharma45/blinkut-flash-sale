@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blinkut.local/schemas/events/payment.refunded.schema.json",
+  "allOf": [
+    { "$ref": "envelope.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "payment.refunded" },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["order_id", "refund_id", "payment_id", "store_id", "product_id", "reason"],
+          "properties": {
+            "order_id": { "type": "string", "format": "uuid" },
+            "refund_id": { "type": "string", "minLength": 1 },
+            "payment_id": { "type": ["string", "null"] },
+            "store_id": { "type": ["string", "null"] },
+            "product_id": { "type": ["string", "null"] },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+  ]
+}

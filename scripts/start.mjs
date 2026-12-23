@@ -12,6 +12,8 @@ const LONG_RUNNING_SERVICES = [
   'redpanda',
   'inventory-1',
   'inventory-2',
+  'catalog-1',
+  'catalog-2',
   'checkout',
   'payment-mock',
   'notification',

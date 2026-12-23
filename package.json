@@ -16,6 +16,8 @@
     "test:all": "vitest run",
     "migrate": "node packages/shared/dist/cli/migrate.js",
     "seed": "tsx scripts/seed.ts",
+    "dlq": "tsx scripts/dlq.ts",
+    "replay:catalog": "node services/catalog/dist/cli/replay.js",
     "up": "node scripts/start.mjs",
     "down": "docker compose down",
     "test:1:20x": "node scripts/run-test1-20x.mjs",
@@ -28,11 +30,14 @@
     "@testcontainers/redis": "12.2.3",
     "@testcontainers/redpanda": "12.2.3",
     "@types/node": "24.19.5",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
     "eslint": "10.17.0",
     "testcontainers": "12.2.3",
     "tsx": "4.23.16",
     "typescript": "5.9.3",
     "typescript-eslint": "8.77.0",
-    "vitest": "5.1.2"
+    "vitest": "5.1.2",
+    "yaml": "2.9.1"
   }
 }

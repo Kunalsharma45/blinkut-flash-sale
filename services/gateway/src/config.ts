@@ -12,6 +12,8 @@ const GatewayEnvSchema = z.object({
   INVENTORY_URLS: z.string().min(1),
   CHECKOUT_URL: z.string().optional(),
   CATALOG_URL: z.string().optional(),
+  CATALOG_URLS: z.string().optional(),
+  OPENAPI_PATH: z.string().optional(),
   UPSTREAM_TIMEOUT_MS: positiveIntFromEnv(10_000),
   GATEWAY_UPSTREAM_MAX_SOCKETS: positiveIntFromEnv(128),
   GATEWAY_MAX_INFLIGHT_UPSTREAM: positiveIntFromEnv(600),
@@ -29,6 +31,8 @@ export interface GatewayConfig {
   inventoryUrls: string[];
   checkoutUrl?: string;
   catalogUrl?: string;
+  catalogUrls?: string[];
+  openApiPath?: string;
   upstreamTimeoutMs?: number;
   upstreamMaxSockets?: number;
   maxInFlightUpstream?: number;
@@ -47,6 +51,11 @@ export function loadGatewayConfig(
     throw new Error('INVENTORY_URLS must contain at least one URL');
   }
 
+  const catalogUrls = (env.CATALOG_URLS ?? env.CATALOG_URL ?? '')
+    .split(',')
+    .map((u) => u.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
   return {
     port: env.PORT,
     host: env.HOST,
@@ -57,7 +66,9 @@ export function loadGatewayConfig(
     enableEval: env.ENABLE_EVAL,
     inventoryUrls,
     checkoutUrl: env.CHECKOUT_URL ? env.CHECKOUT_URL.replace(/\/+$/, '') : undefined,
-    catalogUrl: env.CATALOG_URL ? env.CATALOG_URL.replace(/\/+$/, '') : undefined,
+    catalogUrl: catalogUrls[0],
+    catalogUrls: catalogUrls.length > 0 ? catalogUrls : undefined,
+    openApiPath: env.OPENAPI_PATH,
     upstreamTimeoutMs: env.UPSTREAM_TIMEOUT_MS,
     upstreamMaxSockets: env.GATEWAY_UPSTREAM_MAX_SOCKETS,
     maxInFlightUpstream: env.GATEWAY_MAX_INFLIGHT_UPSTREAM,

@@ -8,6 +8,7 @@ import {
   IdempotentConsumer,
   OutboxRelay,
   REDIS_KEYS,
+  SERVICE_TOKEN_HEADER,
   SOLD_OUT_TTL_MS,
   SOLD_OUT_WRITE_LUA,
   TOPICS,
@@ -959,7 +960,48 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
 
     relay?.wake();
 
-    // NOTE (Phase 2): cannot wait for catalog read model until catalog is built in Phase 4.
+    if (config.catalogUrl) {
+      const waitTimeoutMs = config.evalCatalogWaitTimeoutMs ?? 10_000;
+      const deadline = Date.now() + waitTimeoutMs;
+      const checkUrl = `${config.catalogUrl}/internal/stores/${encodeURIComponent(storeId)}/products/${encodeURIComponent(productId)}`;
+      let synced = false;
+
+      while (Date.now() < deadline) {
+        try {
+          const catRes = await fetch(checkUrl, {
+            headers: {
+              [SERVICE_TOKEN_HEADER]: config.internalServiceToken,
+              [CORRELATION_ID_HEADER]: correlationId,
+            },
+            signal: AbortSignal.timeout(Math.min(1_500, Math.max(100, deadline - Date.now()))),
+          });
+          if (catRes.ok) {
+            const catBody = (await catRes.json()) as { version?: number; epoch?: number };
+            if (
+              typeof catBody.version === 'number' &&
+              catBody.version >= seeded.version &&
+              typeof catBody.epoch === 'number' &&
+              catBody.epoch >= seeded.epoch
+            ) {
+              synced = true;
+              break;
+            }
+          }
+        } catch {
+          // Retry until timeout expires.
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      if (!synced) {
+        logger.warn(
+          { store_id: storeId, product_id: productId, target_version: seeded.version, wait_timeout_ms: waitTimeoutMs },
+          'eval_setup_catalog_wait_timeout',
+        );
+        return reply.code(504).send({ error: 'catalog_sync_timeout' });
+      }
+    }
+
     return reply.code(200).send({ users });
   });
 

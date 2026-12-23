@@ -171,3 +171,22 @@ These approved overrides take precedence over anything that conflicts in `docs/S
 | 13 | `notification` crashes **before** or **after** DB commit | Either uncommitted (offset uncommitted) or `processed_events` + `notifications` committed atomically | Consumer retries on restart; `processed_events` + `event_id UNIQUE` guarantee each event is recorded at most once | No lost or duplicate notifications |
 | 14 | `Redis` crashes or loses keys during reserve/release | Postgres holds exact `stock` & `reservations` state | `inventory` treats Redis errors as cache miss and checks Postgres; release writes explicit `'available'` sentinel with new `stock.version` | Redis never grants stock; zero false oversell |
 
+---
+
+## Phase 4 Catalog Read Model, Caching, DLQ & Replay Decisions
+
+### CQRS Separation & Never Calling Inventory
+- `catalog` runs as **2 replicas** (`catalog-1`, `catalog-2`) with its own `catalog_db` (`products_read_model`, `processed_events`) and has **zero** `INVENTORY_URL` configuration or HTTP clients to `inventory`. Even when `inventory` is stopped, `GET /api/stores/:storeId/products` continues serving fast.
+- `inventory`'s `POST /internal/eval/setup` waits synchronously over HTTP (`GET CATALOG_URL/internal/stores/:storeId/products/:productId`) until `catalog` reports `version >= seeded.version` and `epoch >= seeded.epoch`, returning `504` on timeout (`EVAL_CATALOG_WAIT_TIMEOUT_MS`, default `10s`).
+
+### Caching Strategy & Fix #2 (Redelivery Cache Repair)
+- Store listings (`REDIS_KEYS.catalogStore`) use **single-flight** request coalescing (concurrent misses share one Postgres query), **stale-while-revalidate** (`CATALOG_SWR_MS`, default `5s`), and **TTL with jitter** (`30s + 0..10s`). Any Redis error falls back directly to `products_read_model` in Postgres (`/health/ready` checks Postgres so a Redis restart does not pull `catalog` out of rotation).
+- Product entries (`REDIS_KEYS.catalogProduct`) are updated using `CATALOG_CACHE_WRITE_LUA` (strict version guard) in both `afterCommit` and `onDuplicate` (**Fix #2**). On redelivered duplicate events, `catalog` reads the authoritative row from `products_read_model` (never downgrading) and runs the version-guarded Redis write **before** committing the Kafka offset.
+- Store hits overlay any newer product-hash entries from Redis via a pipeline so a concurrent SWR read can never serve an older version after a product update.
+
+### Replay (Fix #3), DLQ CLI, Schemas & OpenAPI
+- `replayCatalogFromOffsetZero` (`pnpm replay:catalog`) **truncates both `processed_events` and `products_read_model` in one transaction**, scans and deletes only `blinkut:v1:catalog:*` and `blinkut:v1:catalog_store:*` keys (never `FLUSHALL`, keeping sold-out and rate-limit state intact), replays `inventory.events` from offset `0` up to partition high-watermarks, and warms Redis.
+- `scripts/dlq.ts` (`pnpm dlq list` / `pnpm dlq replay`) inspects `<topic>.dlq` using ephemeral consumers bounded by high-watermark offsets (exiting immediately on empty topics) and republishes selected messages back onto the base topic with `x-dlq-replayed-at` and original offset headers.
+- All 16 event types (including `payment.void.requested`) have Draft 2020-12 JSON Schemas in `docs/events/` referencing `envelope.schema.json`, validated with `ajv@8.20.0` + `ajv-formats@3.0.1` in unit tests.
+- OpenAPI 3.1 contract lives in `docs/openapi.yaml` and is served by `gateway` at `/openapi.yaml` with a self-contained zero-CDN HTML viewer at `/docs`.
+

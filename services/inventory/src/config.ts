@@ -14,6 +14,8 @@ const InventoryEnvSchema = z.object({
   ENABLE_EVAL: booleanFromEnv(false),
   EVAL_MAX_STOCK: positiveIntFromEnv(1_000_000),
   EVAL_MAX_USERS: positiveIntFromEnv(5_000),
+  CATALOG_URL: z.string().optional(),
+  EVAL_CATALOG_WAIT_TIMEOUT_MS: positiveIntFromEnv(10_000),
   MAX_RESERVE_QTY: positiveIntFromEnv(10),
   RESERVATION_TTL_SECONDS: positiveIntFromEnv(120),
   INVENTORY_SAFETY_DEADLINE_SECONDS: positiveIntFromEnv(180),
@@ -39,6 +41,8 @@ export interface InventoryConfig {
   enableEval: boolean;
   evalMaxStock: number;
   evalMaxUsers: number;
+  catalogUrl?: string;
+  evalCatalogWaitTimeoutMs?: number;
   maxReserveQty: number;
   reservationTtlSeconds: number;
   safetyDeadlineSeconds: number;
@@ -72,6 +76,8 @@ export function loadInventoryConfig(
     enableEval: env.ENABLE_EVAL,
     evalMaxStock: env.EVAL_MAX_STOCK,
     evalMaxUsers: env.EVAL_MAX_USERS,
+    catalogUrl: env.CATALOG_URL ? env.CATALOG_URL.replace(/\/+$/, '') : undefined,
+    evalCatalogWaitTimeoutMs: env.EVAL_CATALOG_WAIT_TIMEOUT_MS,
     maxReserveQty: env.MAX_RESERVE_QTY,
     reservationTtlSeconds: env.RESERVATION_TTL_SECONDS,
     safetyDeadlineSeconds: env.INVENTORY_SAFETY_DEADLINE_SECONDS,

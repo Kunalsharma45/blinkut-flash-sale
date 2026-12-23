@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blinkut.local/schemas/events/inventory.confirm_rejected.schema.json",
+  "allOf": [
+    { "$ref": "envelope.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "inventory.confirm_rejected" },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["store_id", "product_id", "reservation_id", "order_id", "reason"],
+          "properties": {
+            "store_id": { "type": "string", "minLength": 1 },
+            "product_id": { "type": "string", "minLength": 1 },
+            "reservation_id": { "type": "string", "format": "uuid" },
+            "order_id": { "type": ["string", "null"], "format": "uuid" },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+  ]
+}

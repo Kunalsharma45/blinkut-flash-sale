@@ -119,6 +119,9 @@ export class OutboxRelay {
       serializers: stringSerializers,
       autocreateTopics: false,
       acks: -1,
+      timeout: 3_000,
+      retries: 1,
+      retryDelay: 250,
     });
     this.loopPromise = this.runLoop();
     await Promise.resolve();

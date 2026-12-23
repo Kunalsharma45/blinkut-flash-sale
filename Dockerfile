@@ -10,6 +10,7 @@ COPY packages/shared/package.json ./packages/shared/
 COPY services/inventory/package.json ./services/inventory/
 COPY services/gateway/package.json ./services/gateway/
 COPY services/checkout/package.json ./services/checkout/
+COPY services/catalog/package.json ./services/catalog/
 COPY services/payment-mock/package.json ./services/payment-mock/
 COPY services/notification/package.json ./services/notification/
 RUN pnpm install --frozen-lockfile
@@ -18,6 +19,7 @@ COPY packages/shared ./packages/shared
 COPY services ./services
 RUN pnpm --filter @blinkut/shared build \
  && pnpm --filter @blinkut/inventory build \
+ && pnpm --filter @blinkut/catalog build \
  && pnpm --filter @blinkut/gateway build \
  && pnpm --filter @blinkut/checkout build \
  && pnpm --filter @blinkut/payment-mock build \
@@ -75,9 +77,25 @@ COPY --from=build /app/packages/shared/dist ./packages/shared/dist
 COPY --from=build /app/services/gateway/package.json ./services/gateway/
 COPY --from=build /app/services/gateway/node_modules ./services/gateway/node_modules
 COPY --from=build /app/services/gateway/dist ./services/gateway/dist
+COPY docs/openapi.yaml ./docs/openapi.yaml
 USER node
 EXPOSE 3000
 CMD ["node", "services/gateway/dist/server.js"]
+
+FROM node:24.24.0-slim AS catalog
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages/shared/package.json ./packages/shared/
+COPY --from=build /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=build /app/packages/shared/dist ./packages/shared/dist
+COPY --from=build /app/services/catalog/package.json ./services/catalog/
+COPY --from=build /app/services/catalog/node_modules ./services/catalog/node_modules
+COPY --from=build /app/services/catalog/dist ./services/catalog/dist
+USER node
+EXPOSE 3007
+CMD ["node", "services/catalog/dist/server.js"]
 
 FROM node:24.24.0-slim AS checkout
 WORKDIR /app

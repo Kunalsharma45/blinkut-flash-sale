@@ -1,5 +1,7 @@
+import { readFile } from 'node:fs/promises';
 import { Agent as HttpAgent, request as httpRequest } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
+import { resolve } from 'node:path';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import {
   CORRELATION_ID_HEADER,
@@ -237,6 +239,14 @@ export async function createGatewayApp(config: GatewayConfig): Promise<FastifyIn
   });
 
   const pickInventory = createRoundRobinPicker(config.inventoryUrls);
+  const catalogTargets =
+    config.catalogUrls && config.catalogUrls.length > 0
+      ? config.catalogUrls
+      : config.catalogUrl
+        ? [config.catalogUrl]
+        : [];
+  const pickCatalog = catalogTargets.length > 0 ? createRoundRobinPicker(catalogTargets) : null;
+  const openApiPath = config.openApiPath ?? resolve(process.cwd(), 'docs/openapi.yaml');
   const timeoutMs = config.upstreamTimeoutMs ?? 10_000;
   const jwtAuth = createJwtAuthPreHandler({ secret: config.jwtSecret });
 
@@ -370,18 +380,59 @@ export async function createGatewayApp(config: GatewayConfig): Promise<FastifyIn
     });
   });
 
-  // Public products route (wired to catalog in Phase 4)
+  // Public products route -> round-robin catalog replicas (never calls inventory)
   app.get('/api/stores/:storeId/products', async (request, reply) => {
-    if (!config.catalogUrl) {
+    if (!pickCatalog) {
       return reply.code(503).send({ error: 'catalog_service_unavailable' });
     }
     const { storeId } = request.params as { storeId: string };
+    const base = pickCatalog();
     await proxyRequest(
       request,
       reply,
-      `${config.catalogUrl}/internal/stores/${encodeURIComponent(storeId)}/products`,
+      `${base}/internal/stores/${encodeURIComponent(storeId)}/products`,
       {},
     );
+  });
+
+  // OpenAPI specification and self-contained documentation viewer (zero external CDN deps)
+  app.get('/openapi.yaml', async (_request, reply) => {
+    try {
+      const yamlText = await readFile(openApiPath, 'utf8');
+      return reply.type('application/yaml; charset=utf-8').code(200).send(yamlText);
+    } catch {
+      return reply.code(404).send({ error: 'openapi_not_found' });
+    }
+  });
+
+  app.get('/docs', (_request, reply) => {
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Blinkut Flash Sale API Docs</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 960px; padding: 0 1rem; color: #18181b; background: #fafafa; }
+    h1 { margin-bottom: 0.25rem; }
+    p { color: #52525b; }
+    a { color: #2563eb; }
+    pre { background: #18181b; color: #e4e4e7; padding: 1rem; border-radius: 8px; overflow-x: auto; font-size: 0.875rem; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <h1>Blinkut Flash Sale API</h1>
+  <p>OpenAPI 3.1 contract served from <a href="/openapi.yaml">/openapi.yaml</a>.</p>
+  <pre id="spec">Loading /openapi.yaml...</pre>
+  <script>
+    fetch('/openapi.yaml')
+      .then((r) => (r.ok ? r.text() : Promise.reject(new Error('HTTP ' + r.status))))
+      .then((t) => { document.getElementById('spec').textContent = t; })
+      .catch((e) => { document.getElementById('spec').textContent = 'Failed to load OpenAPI spec: ' + e.message; });
+  </script>
+</body>
+</html>`;
+    return reply.type('text/html; charset=utf-8').code(200).send(html);
   });
 
   // Authenticated checkout & orders routes (wired to checkout in Phase 3)

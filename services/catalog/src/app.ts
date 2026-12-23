@@ -1,0 +1,377 @@
+import Fastify, { type FastifyInstance } from 'fastify';
+import { Redis } from 'ioredis';
+import { z } from 'zod';
+import {
+  CATALOG_CACHE_WRITE_LUA,
+  IdempotentConsumer,
+  REDIS_KEYS,
+  TOPICS,
+  createLogger,
+  createPgPool,
+  createServiceTokenPreHandler,
+  registerHealthRoutes,
+  registerHttpLogging,
+  type PgPool,
+} from '@blinkut/shared';
+import type { CatalogConfig } from './config.js';
+import { CatalogMetrics } from './metrics.js';
+import {
+  STOCK_EVENT_TYPES,
+  applyStockEventTx,
+  toProductPublicDto,
+  type AppliedCatalogUpdate,
+  type ProductPublicDto,
+  type ProductReadRow,
+} from './readModel.js';
+
+interface CachedStorePayload {
+  fetched_at_ms: number;
+  products: ProductPublicDto[];
+}
+
+export interface CatalogAppHandle {
+  app: FastifyInstance;
+  pool: PgPool;
+  redis: Redis;
+  metrics: CatalogMetrics;
+  pauseConsumer: () => Promise<void>;
+  resumeConsumer: () => Promise<void>;
+  close: () => Promise<void>;
+}
+
+/**
+ * CQRS Catalog service.
+ * NEVER calls inventory synchronously (zero HTTP clients to inventory).
+ * Consumes `inventory.events` into its own DB, updates Redis with version-guarded
+ * Lua writes on both fresh commits and redelivered duplicates (Fix #2), and serves
+ * public store listings with single-flight, stale-while-revalidate, jittered TTL,
+ * and automatic DB fallback if Redis fails.
+ */
+export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAppHandle> {
+  const logger = createLogger({ service: 'catalog', level: config.logLevel });
+  const metrics = new CatalogMetrics(config.replicaId);
+
+  const pool = createPgPool({
+    connectionString: config.databaseUrl,
+    applicationName: `blinkut-${config.replicaId}`,
+    max: config.dbPoolMax,
+    connectionTimeoutMs: config.dbConnectTimeoutMs ?? 2_000,
+    lockTimeoutMs: config.dbLockTimeoutMs ?? 2_000,
+    statementTimeoutMs: config.dbStatementTimeoutMs ?? 5_000,
+  });
+
+  const redis = new Redis(config.redisUrl, {
+    protocol: 2,
+    maxRetriesPerRequest: 1,
+    commandTimeout: 500,
+    enableOfflineQueue: false,
+  });
+  redis.on('error', (err) => {
+    logger.warn({ err: err.message }, 'catalog_redis_error');
+  });
+
+  function jitteredTtlMs(): number {
+    return config.cacheTtlBaseMs + Math.floor(Math.random() * (config.cacheTtlJitterMs + 1));
+  }
+
+  async function writeProductCache(
+    storeId: string,
+    productId: string,
+    dto: ProductPublicDto,
+  ): Promise<void> {
+    try {
+      const pipe = redis.pipeline();
+      pipe.eval(
+        CATALOG_CACHE_WRITE_LUA,
+        1,
+        REDIS_KEYS.catalogProduct(storeId, productId),
+        JSON.stringify(dto),
+        String(dto.version),
+        String(jitteredTtlMs()),
+      );
+      pipe.del(REDIS_KEYS.catalogStore(storeId));
+      await pipe.exec();
+    } catch (err) {
+      metrics.recordCacheError();
+      logger.warn(
+        {
+          store_id: storeId,
+          product_id: productId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'catalog_redis_write_failed',
+      );
+    }
+  }
+
+  async function queryStoreProductsFromDb(storeId: string): Promise<ProductPublicDto[]> {
+    const res = await pool.query<ProductReadRow>(
+      `SELECT store_id, product_id, name, price_cents, available, sold_out, version, epoch, updated_at
+       FROM products_read_model
+       WHERE store_id = $1
+       ORDER BY product_id ASC`,
+      [storeId],
+    );
+    return res.rows.map(toProductPublicDto);
+  }
+
+  const inFlightStoreFetches = new Map<string, Promise<ProductPublicDto[]>>();
+
+  async function refreshStoreCache(storeId: string): Promise<ProductPublicDto[]> {
+    const existing = inFlightStoreFetches.get(storeId);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = (async () => {
+      const products = await queryStoreProductsFromDb(storeId);
+      const cacheValue: CachedStorePayload = {
+        fetched_at_ms: Date.now(),
+        products,
+      };
+      try {
+        await redis.set(
+          REDIS_KEYS.catalogStore(storeId),
+          JSON.stringify(cacheValue),
+          'PX',
+          jitteredTtlMs(),
+        );
+      } catch (err) {
+        metrics.recordCacheError();
+        logger.warn(
+          { store_id: storeId, err: err instanceof Error ? err.message : String(err) },
+          'catalog_store_cache_set_failed',
+        );
+      }
+      return products;
+    })().finally(() => {
+      inFlightStoreFetches.delete(storeId);
+    });
+
+    inFlightStoreFetches.set(storeId, promise);
+    return promise;
+  }
+
+  async function overlayNewerProductHashes(
+    storeId: string,
+    products: ProductPublicDto[],
+  ): Promise<ProductPublicDto[]> {
+    if (products.length === 0) {
+      return products;
+    }
+    try {
+      const pipe = redis.pipeline();
+      for (const p of products) {
+        pipe.hget(REDIS_KEYS.catalogProduct(storeId, p.product_id), 'payload');
+      }
+      const replies = await pipe.exec();
+      if (!replies) {
+        return products;
+      }
+      return products.map((p, idx) => {
+        const entry = replies[idx];
+        if (!entry || entry[0] || typeof entry[1] !== 'string') {
+          return p;
+        }
+        try {
+          const cached = JSON.parse(entry[1]) as ProductPublicDto;
+          return cached.version > p.version ? cached : p;
+        } catch {
+          return p;
+        }
+      });
+    } catch {
+      metrics.recordCacheError();
+      return products;
+    }
+  }
+
+  async function getStoreProducts(storeId: string): Promise<ProductPublicDto[]> {
+    try {
+      const raw = await redis.get(REDIS_KEYS.catalogStore(storeId));
+      if (raw) {
+        const parsed = JSON.parse(raw) as CachedStorePayload;
+        const ageMs = Date.now() - parsed.fetched_at_ms;
+        metrics.recordCacheHit();
+        if (ageMs > config.staleWhileRevalidateMs) {
+          // Stale-while-revalidate: serve stale now and refresh asynchronously.
+          void refreshStoreCache(storeId).catch((err: unknown) => {
+            logger.warn(
+              { store_id: storeId, err: err instanceof Error ? err.message : String(err) },
+              'catalog_swr_refresh_failed',
+            );
+          });
+        }
+        return overlayNewerProductHashes(storeId, parsed.products);
+      }
+    } catch (err) {
+      metrics.recordCacheError();
+      logger.warn(
+        { store_id: storeId, err: err instanceof Error ? err.message : String(err) },
+        'catalog_store_cache_read_failed_falling_back_to_db',
+      );
+      return queryStoreProductsFromDb(storeId);
+    }
+
+    metrics.recordCacheMiss();
+    return refreshStoreCache(storeId);
+  }
+
+  const pendingCacheByEvent = new Map<string, AppliedCatalogUpdate>();
+
+  function buildConsumer(): IdempotentConsumer {
+    return new IdempotentConsumer({
+      groupId: 'catalog-read-model',
+      clientId: `${config.replicaId}-consumer`,
+      brokers: config.kafkaBrokers,
+      topics: [TOPICS.INVENTORY_EVENTS],
+      pool,
+      logger,
+      mode: 'earliest',
+      handler: async ({ client, envelope }) => {
+        const applied = await applyStockEventTx(client, envelope);
+        if (applied) {
+          pendingCacheByEvent.set(envelope.event_id, applied);
+        }
+      },
+      afterCommit: async ({ envelope }) => {
+        const applied = pendingCacheByEvent.get(envelope.event_id);
+        pendingCacheByEvent.delete(envelope.event_id);
+        if (applied) {
+          await writeProductCache(applied.storeId, applied.productId, applied.dto);
+          const lagSec = (Date.now() - Date.parse(envelope.occurred_at)) / 1_000;
+          metrics.recordEventApplied(envelope.type, lagSec);
+        }
+      },
+      // Fix #2: On redelivered event already in processed_events, re-run the
+      // version-guarded Redis write from the authoritative read-model row BEFORE
+      // committing the Kafka offset so a post-DB-commit crash heals the cache.
+      onDuplicate: async ({ envelope }) => {
+        if (!STOCK_EVENT_TYPES.has(envelope.type)) {
+          return;
+        }
+        const storeId = envelope.data['store_id'];
+        const productId = envelope.data['product_id'];
+        if (typeof storeId !== 'string' || typeof productId !== 'string') {
+          return;
+        }
+        const res = await pool.query<ProductReadRow>(
+          `SELECT store_id, product_id, name, price_cents, available, sold_out, version, epoch, updated_at
+           FROM products_read_model
+           WHERE store_id = $1 AND product_id = $2`,
+          [storeId, productId],
+        );
+        const row = res.rows[0];
+        if (row) {
+          await writeProductCache(row.store_id, row.product_id, toProductPublicDto(row));
+        }
+      },
+      onDlq: () => {
+        metrics.recordDlq();
+      },
+    });
+  }
+
+  let consumer: IdempotentConsumer | null = null;
+  if (config.startConsumer ?? true) {
+    consumer = buildConsumer();
+    await consumer.start();
+  }
+
+  const app = Fastify({ logger: false });
+  registerHttpLogging(app, logger, 'catalog');
+
+  // Health stays ready on Postgres even if Redis degrades (SPEC 7: fall back to DB).
+  registerHealthRoutes(app, {
+    service: 'catalog',
+    checks: {
+      postgres: async () => {
+        await pool.query('SELECT 1');
+      },
+    },
+  });
+
+  app.get('/metrics', (_request, reply) =>
+    reply.type('text/plain; version=0.0.4; charset=utf-8').send(metrics.renderPrometheus()),
+  );
+
+  const serviceAuth = createServiceTokenPreHandler(config.internalServiceToken);
+
+  app.get(
+    '/internal/stores/:storeId/products',
+    { preHandler: serviceAuth },
+    async (request, reply) => {
+      const params = z.object({ storeId: z.string().min(1).max(128) }).safeParse(request.params);
+      if (!params.success) {
+        return reply.code(400).send({ error: 'invalid_request' });
+      }
+      const products = await getStoreProducts(params.data.storeId);
+      return reply.code(200).send({
+        store_id: params.data.storeId,
+        products,
+      });
+    },
+  );
+
+  app.get(
+    '/internal/stores/:storeId/products/:productId',
+    { preHandler: serviceAuth },
+    async (request, reply) => {
+      const params = z
+        .object({ storeId: z.string().min(1).max(128), productId: z.string().min(1).max(128) })
+        .safeParse(request.params);
+      if (!params.success) {
+        return reply.code(400).send({ error: 'invalid_request' });
+      }
+      const res = await pool.query<ProductReadRow>(
+        `SELECT store_id, product_id, name, price_cents, available, sold_out, version, epoch, updated_at
+         FROM products_read_model
+         WHERE store_id = $1 AND product_id = $2`,
+        [params.data.storeId, params.data.productId],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        return reply.code(404).send({ error: 'not_found' });
+      }
+      return reply.code(200).send({
+        store_id: row.store_id,
+        ...toProductPublicDto(row),
+        epoch: Number(row.epoch),
+      });
+    },
+  );
+
+  app.get('/internal/stats', { preHandler: serviceAuth }, (_request, reply) =>
+    reply.code(200).send(metrics.snapshot()),
+  );
+
+  await app.ready();
+
+  return {
+    app,
+    pool,
+    redis,
+    metrics,
+    pauseConsumer: async () => {
+      if (consumer) {
+        await consumer.stop();
+        consumer = null;
+      }
+    },
+    resumeConsumer: async () => {
+      if (!consumer && (config.startConsumer ?? true)) {
+        consumer = buildConsumer();
+        await consumer.start();
+      }
+    },
+    close: async () => {
+      await app.close();
+      if (consumer) {
+        await consumer.stop();
+        consumer = null;
+      }
+      await redis.quit();
+      await pool.end();
+    },
+  };
+}

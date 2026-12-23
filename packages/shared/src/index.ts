@@ -2,6 +2,7 @@ export * from './auth.js';
 export * from './consumer.js';
 export * from './correlation.js';
 export * from './db.js';
+export * from './dlq.js';
 export * from './env.js';
 export * from './events.js';
 export * from './health.js';

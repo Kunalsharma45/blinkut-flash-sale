@@ -13,6 +13,8 @@ x-inventory-env: &inventory-env
   ENABLE_EVAL: ${ENABLE_EVAL:-false}
   EVAL_MAX_STOCK: ${EVAL_MAX_STOCK:-1000000}
   EVAL_MAX_USERS: ${EVAL_MAX_USERS:-5000}
+  CATALOG_URL: http://catalog-1:3007
+  EVAL_CATALOG_WAIT_TIMEOUT_MS: ${EVAL_CATALOG_WAIT_TIMEOUT_MS:-10000}
   MAX_RESERVE_QTY: ${MAX_RESERVE_QTY:-10}
   RESERVATION_TTL_SECONDS: ${RESERVATION_TTL_SECONDS:-120}
   INVENTORY_SAFETY_DEADLINE_SECONDS: ${INVENTORY_SAFETY_DEADLINE_SECONDS:-180}
@@ -28,7 +30,9 @@ x-gateway-env: &gateway-env
   INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Set INTERNAL_SERVICE_TOKEN in .env}
   ENABLE_EVAL: ${ENABLE_EVAL:-false}
   INVENTORY_URLS: http://inventory-1:3001,http://inventory-2:3001
+  CATALOG_URLS: http://catalog-1:3007,http://catalog-2:3007
   CHECKOUT_URL: http://checkout:3004
+  OPENAPI_PATH: /app/docs/openapi.yaml
   GATEWAY_UPSTREAM_MAX_SOCKETS: ${GATEWAY_UPSTREAM_MAX_SOCKETS:-128}
   GATEWAY_MAX_INFLIGHT_UPSTREAM: ${GATEWAY_MAX_INFLIGHT_UPSTREAM:-600}
   GATEWAY_UPSTREAM_QUEUE_TIMEOUT_MS: ${GATEWAY_UPSTREAM_QUEUE_TIMEOUT_MS:-5000}
@@ -336,6 +340,86 @@ services:
     networks:
       - blinkut_net
 
+  catalog-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: catalog
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PORT: "3007"
+      HOST: 0.0.0.0
+      REPLICA_ID: catalog-1
+      CATALOG_DATABASE_URL: postgres://${CATALOG_DB_USER:-catalog_svc}:${CATALOG_DB_PASSWORD}@postgres:5432/${CATALOG_DB_NAME:-catalog_db}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Set INTERNAL_SERVICE_TOKEN in .env}
+      DB_POOL_MAX: ${CATALOG_DB_POOL_MAX:-20}
+      CATALOG_CACHE_TTL_BASE_MS: ${CATALOG_CACHE_TTL_BASE_MS:-30000}
+      CATALOG_CACHE_TTL_JITTER_MS: ${CATALOG_CACHE_TTL_JITTER_MS:-10000}
+      CATALOG_SWR_MS: ${CATALOG_SWR_MS:-5000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3007/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+    networks:
+      - blinkut_net
+
+  catalog-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: catalog
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PORT: "3007"
+      HOST: 0.0.0.0
+      REPLICA_ID: catalog-2
+      CATALOG_DATABASE_URL: postgres://${CATALOG_DB_USER:-catalog_svc}:${CATALOG_DB_PASSWORD}@postgres:5432/${CATALOG_DB_NAME:-catalog_db}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Set INTERNAL_SERVICE_TOKEN in .env}
+      DB_POOL_MAX: ${CATALOG_DB_POOL_MAX:-20}
+      CATALOG_CACHE_TTL_BASE_MS: ${CATALOG_CACHE_TTL_BASE_MS:-30000}
+      CATALOG_CACHE_TTL_JITTER_MS: ${CATALOG_CACHE_TTL_JITTER_MS:-10000}
+      CATALOG_SWR_MS: ${CATALOG_SWR_MS:-5000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3007/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+    networks:
+      - blinkut_net
+
   gateway-1:
     build:
       context: .
@@ -351,6 +435,10 @@ services:
       inventory-1:
         condition: service_healthy
       inventory-2:
+        condition: service_healthy
+      catalog-1:
+        condition: service_healthy
+      catalog-2:
         condition: service_healthy
       checkout:
         condition: service_healthy
@@ -378,6 +466,10 @@ services:
       inventory-1:
         condition: service_healthy
       inventory-2:
+        condition: service_healthy
+      catalog-1:
+        condition: service_healthy
+      catalog-2:
         condition: service_healthy
       checkout:
         condition: service_healthy

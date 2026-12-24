@@ -114,6 +114,21 @@ export interface CheckoutAppHandle {
 export async function createCheckoutApp(config: CheckoutConfig): Promise<CheckoutAppHandle> {
   const logger = createLogger({ service: 'checkout', level: config.logLevel });
   const metrics = new ServiceMetrics('checkout', 'checkout-1');
+  for (const outcome of [
+    'confirmed',
+    'cancelled_timeout',
+    'cancelled_payment_failed',
+    'refund_pending',
+    'refunded',
+  ]) {
+    metrics.incCustomCounter(
+      'checkout_order_outcomes_total',
+      'Order saga terminal and compensation outcomes.',
+      { outcome },
+      0,
+    );
+  }
+  const stuckPendingThresholdSec = Math.max(3, Math.floor(config.paymentTimeoutSeconds / 2));
 
   const pool = createPgPool({
     connectionString: config.databaseUrl,
@@ -157,7 +172,7 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
       );
       const order = sel.rows[0];
       if (!order) {
-        return false;
+        return null;
       }
 
       const upd = await client.query<{ version: string }>(
@@ -170,7 +185,7 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
         [order.id],
       );
       if (upd.rowCount === 0) {
-        return false;
+        return null;
       }
       const newVersion = Number(upd.rows[0]!.version);
 
@@ -236,13 +251,27 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
         },
       });
       await insertOutboxEvent(client, TOPICS.PAYMENT_COMMANDS, voidEnv);
-      return true;
+      return order;
     });
 
     if (expired) {
+      metrics.incCustomCounter(
+        'checkout_order_outcomes_total',
+        'Order saga terminal and compensation outcomes.',
+        { outcome: 'cancelled_timeout' },
+      );
+      logger.warn(
+        {
+          order_id: expired.id,
+          correlation_id: expired.correlation_id,
+          reason: 'payment_timeout',
+        },
+        'checkout_order_cancelled_timeout',
+      );
       relay?.wake();
+      return true;
     }
-    return expired;
+    return false;
   }
 
   async function runTimeoutSweepOnce(): Promise<number> {
@@ -357,6 +386,11 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
               },
             });
             await insertOutboxEvent(client, TOPICS.CHECKOUT_EVENTS, confirmedEnv);
+            metrics.incCustomCounter(
+              'checkout_order_outcomes_total',
+              'Order saga terminal and compensation outcomes.',
+              { outcome: 'confirmed' },
+            );
             return;
           }
 
@@ -400,6 +434,15 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
             },
           });
           await insertOutboxEvent(client, TOPICS.PAYMENT_COMMANDS, refundEnv);
+          metrics.incCustomCounter(
+            'checkout_order_outcomes_total',
+            'Order saga terminal and compensation outcomes.',
+            { outcome: 'refund_pending' },
+          );
+          logger.warn(
+            { order_id: order.id, correlation_id: order.correlation_id, reason },
+            'checkout_order_refund_pending',
+          );
         },
         afterCommit: () => {
           relay?.wake();
@@ -498,6 +541,15 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
             },
           });
           await insertOutboxEvent(client, TOPICS.CHECKOUT_EVENTS, refundedEnv);
+          metrics.incCustomCounter(
+            'checkout_order_outcomes_total',
+            'Order saga terminal and compensation outcomes.',
+            { outcome: 'refunded' },
+          );
+          logger.warn(
+            { order_id: order.id, correlation_id: order.correlation_id, from_status: fromStatus },
+            'checkout_order_refunded',
+          );
         },
         afterCommit: () => {
           relay?.wake();
@@ -547,8 +599,30 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
   app.get('/metrics', async (_request, reply) => {
     try {
       metrics.setOutboxLagSeconds(await queryOutboxLagSeconds(pool));
+      const counts = await pool.query<{ pending_count: number; stuck_count: number }>(
+        `SELECT COUNT(*) FILTER (WHERE status = 'PENDING_PAYMENT')::int AS pending_count,
+                COUNT(*) FILTER (
+                  WHERE status = 'PENDING_PAYMENT'
+                    AND created_at <= now() - ($1::text || ' seconds')::interval
+                )::int AS stuck_count
+         FROM orders`,
+        [String(stuckPendingThresholdSec)],
+      );
+      const row = counts.rows[0];
+      metrics.setCustomGauge(
+        'checkout_orders_pending_payment',
+        'Orders currently awaiting payment webhook.',
+        {},
+        row?.pending_count ?? 0,
+      );
+      metrics.setCustomGauge(
+        'checkout_orders_stuck_pending',
+        'Orders stuck in PENDING_PAYMENT past half the payment timeout.',
+        {},
+        row?.stuck_count ?? 0,
+      );
     } catch {
-      // Keep last known lag if DB query briefly fails.
+      // Keep last known lag/counts if DB query briefly fails.
     }
     return reply.type('text/plain; version=0.0.4; charset=utf-8').send(metrics.renderPrometheus());
   });
@@ -986,6 +1060,15 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
             },
           });
           await insertOutboxEvent(client, TOPICS.PAYMENT_COMMANDS, refundEnv);
+          metrics.incCustomCounter(
+            'checkout_order_outcomes_total',
+            'Order saga terminal and compensation outcomes.',
+            { outcome: 'refund_pending' },
+          );
+          logger.warn(
+            { order_id: order.id, correlation_id: correlationId, reason: 'late_payment_succeeded' },
+            'checkout_order_refund_pending',
+          );
 
           return { outcome: 'late_refund_requested' as const, emitted: true };
         }
@@ -1050,6 +1133,15 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
           },
         });
         await insertOutboxEvent(client, TOPICS.INVENTORY_COMMANDS, releaseEnv);
+        metrics.incCustomCounter(
+          'checkout_order_outcomes_total',
+          'Order saga terminal and compensation outcomes.',
+          { outcome: 'cancelled_payment_failed' },
+        );
+        logger.warn(
+          { order_id: order.id, correlation_id: correlationId, reason: 'payment_failed' },
+          'checkout_order_cancelled_payment_failed',
+        );
 
         return { outcome: 'cancelled' as const, emitted: true };
       }

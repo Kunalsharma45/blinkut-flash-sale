@@ -80,6 +80,22 @@ export async function createPaymentMockApp(
 ): Promise<PaymentMockAppHandle> {
   const logger = createLogger({ service: 'payment-mock', level: config.logLevel });
   const metrics = new ServiceMetrics('payment-mock', 'payment-mock-1');
+  for (const outcome of [
+    'succeeded',
+    'failed',
+    'voided',
+    'refunded',
+    'webhook_delivered',
+    'webhook_failed',
+    'webhook_dropped',
+  ]) {
+    metrics.incCustomCounter(
+      'payment_outcomes_total',
+      'Payment charge, void, refund, and webhook outcomes.',
+      { outcome },
+      0,
+    );
+  }
 
   const pool = createPgPool({
     connectionString: config.databaseUrl,
@@ -341,6 +357,16 @@ export async function createPaymentMockApp(
               'Payment charge, void, refund, and webhook outcomes.',
               { outcome: charge.status.toLowerCase() },
             );
+            if (charge.status === 'FAILED') {
+              logger.warn(
+                {
+                  order_id: charge.order_id,
+                  payment_id: charge.payment_id,
+                  correlation_id: charge.correlation_id,
+                },
+                'payment_mock_charge_failed',
+              );
+            }
             if (!runtimeConfig.autoWebhooksEnabled) {
               return;
             }
@@ -351,7 +377,7 @@ export async function createPaymentMockApp(
                 'Payment charge, void, refund, and webhook outcomes.',
                 { outcome: 'webhook_dropped' },
               );
-              logger.info(
+              logger.warn(
                 { order_id: charge.order_id, correlation_id: charge.correlation_id },
                 'payment_mock_webhook_dropped',
               );
@@ -454,6 +480,10 @@ export async function createPaymentMockApp(
                 'Payment charge, void, refund, and webhook outcomes.',
                 { outcome: 'voided' },
               );
+              logger.warn(
+                { order_id: orderId, correlation_id: envelope.correlation_id, reason },
+                'payment_mock_voided',
+              );
               return;
             }
 
@@ -504,6 +534,10 @@ export async function createPaymentMockApp(
               'Payment charge, void, refund, and webhook outcomes.',
               { outcome: 'refunded' },
             );
+            logger.warn(
+              { order_id: orderId, correlation_id: existing.correlation_id, refund_id: refundId, reason },
+              'payment_mock_refunded',
+            );
             return;
           }
 
@@ -553,6 +587,10 @@ export async function createPaymentMockApp(
               'payment_outcomes_total',
               'Payment charge, void, refund, and webhook outcomes.',
               { outcome: 'refunded' },
+            );
+            logger.warn(
+              { order_id: orderId, correlation_id: envelope.correlation_id, refund_id: refundId, reason },
+              'payment_mock_refunded',
             );
           }
         },

@@ -193,9 +193,19 @@
           "refId": "A"
         },
         {
+          "expr": "sum by (outcome) (rate(checkout_order_outcomes_total[1m]))",
+          "legendFormat": "order:{{outcome}}",
+          "refId": "B"
+        },
+        {
+          "expr": "max(checkout_orders_stuck_pending) or vector(0)",
+          "legendFormat": "stuck_pending",
+          "refId": "C"
+        },
+        {
           "expr": "sum by (service, outcome) (rate(consumer_messages_total[1m]))",
           "legendFormat": "msg:{{service}}/{{outcome}}",
-          "refId": "B"
+          "refId": "D"
         }
       ]
     },

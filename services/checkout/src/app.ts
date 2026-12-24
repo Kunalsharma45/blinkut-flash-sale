@@ -258,12 +258,14 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
   }
 
   let sweeperRunning = false;
+  let activeSweepPromise: Promise<void> | null = null;
   const sweeperTimer = setInterval(() => {
     if (sweeperRunning) {
       return;
     }
     sweeperRunning = true;
-    runTimeoutSweepOnce()
+    activeSweepPromise = runTimeoutSweepOnce()
+      .then(() => undefined)
       .catch((err: unknown) => {
         logger.error(
           { err: err instanceof Error ? err.message : String(err) },
@@ -272,6 +274,7 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
       })
       .finally(() => {
         sweeperRunning = false;
+        activeSweepPromise = null;
       });
   }, config.sweeperIntervalMs);
   sweeperTimer.unref();
@@ -1080,6 +1083,9 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
       }
       if (relay) {
         await relay.stop();
+      }
+      if (activeSweepPromise) {
+        await activeSweepPromise;
       }
       await pool.end();
     },

@@ -311,6 +311,8 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
   let inFlightReserves = 0;
   let sweeperRunning = false;
   let auditorRunning = false;
+  let activeSweepPromise: Promise<void> | null = null;
+  let activeAuditPromise: Promise<void> | null = null;
 
   const runSweepOnce = async (): Promise<number> => {
     return runSweepBatch(pool, logger, metrics, onStockAvailable);
@@ -321,12 +323,14 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
       return;
     }
     sweeperRunning = true;
-    runSweepOnce()
+    activeSweepPromise = runSweepOnce()
+      .then(() => undefined)
       .catch((err: unknown) => {
         logger.error({ err: err instanceof Error ? err.message : String(err) }, 'sweeper_tick_failed');
       })
       .finally(() => {
         sweeperRunning = false;
+        activeSweepPromise = null;
       });
   }, config.sweeperIntervalMs);
   sweeperTimer.unref();
@@ -336,7 +340,7 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
       return;
     }
     auditorRunning = true;
-    runInvariantAudit(pool)
+    activeAuditPromise = runInvariantAudit(pool)
       .then((report) => {
         metrics.recordAuditResult(report.oversell_violations_total);
         if (report.oversell_violations_total > 0) {
@@ -351,6 +355,7 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
       })
       .finally(() => {
         auditorRunning = false;
+        activeAuditPromise = null;
       });
   }, config.auditorIntervalMs);
   auditorTimer.unref();
@@ -1092,6 +1097,12 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
       }
       if (relay) {
         await relay.stop();
+      }
+      if (activeSweepPromise) {
+        await activeSweepPromise;
+      }
+      if (activeAuditPromise) {
+        await activeAuditPromise;
       }
       await redis.quit();
       await pool.end();

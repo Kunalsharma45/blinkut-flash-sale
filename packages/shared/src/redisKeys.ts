@@ -10,6 +10,12 @@ export const REDIS_KEYS = {
   rateLimitIp: (ip: string): string => `blinkut:v1:rl:ip:${ip}`,
   waitingRoom: (storeId: string, productId: string): string =>
     `blinkut:v1:wq:${storeId}:${productId}`,
+  waitingRoomActive: (storeId: string, productId: string): string =>
+    `blinkut:v1:wq:${storeId}:${productId}:active`,
+  waitingRoomQueue: (storeId: string, productId: string): string =>
+    `blinkut:v1:wq:${storeId}:${productId}:queue`,
+  waitingRoomSeq: (storeId: string, productId: string): string =>
+    `blinkut:v1:wq:${storeId}:${productId}:seq`,
 } as const;
 
 export const SOLD_OUT_TTL_MS = 1_000;
@@ -70,4 +76,111 @@ end
 redis.call('HSET', KEYS[1], 'payload', ARGV[1], 'version', tostring(incomingVer))
 redis.call('PEXPIRE', KEYS[1], ttlMs)
 return 1
+`;
+
+/**
+ * Atomic Redis token bucket rate limiter.
+ * KEYS[1] = bucket hash ({ tokens: '<float>', ts: '<ms>' })
+ * ARGV[1] = capacity (tokens)
+ * ARGV[2] = refill rate (tokens per second)
+ * ARGV[3] = current time (ms)
+ * ARGV[4] = cost (tokens, typically 1)
+ *
+ * Returns { allowed (1|0), retryAfterSec (integer >= 1 if rejected, 0 if allowed) }.
+ */
+export const TOKEN_BUCKET_LUA = `
+local capacity = tonumber(ARGV[1])
+local refillPerSec = tonumber(ARGV[2])
+local nowMs = tonumber(ARGV[3])
+local cost = tonumber(ARGV[4])
+
+local tokensRaw = redis.call('HGET', KEYS[1], 'tokens')
+local tsRaw = redis.call('HGET', KEYS[1], 'ts')
+local tokens = capacity
+local lastMs = nowMs
+
+if tokensRaw ~= false and tsRaw ~= false then
+  tokens = tonumber(tokensRaw)
+  lastMs = tonumber(tsRaw)
+  local elapsedSec = math.max(0, (nowMs - lastMs) / 1000.0)
+  tokens = math.min(capacity, tokens + elapsedSec * refillPerSec)
+end
+
+local ttlMs = math.max(5000, math.ceil((capacity / math.max(0.001, refillPerSec)) * 2000))
+
+if tokens >= cost then
+  tokens = tokens - cost
+  redis.call('HSET', KEYS[1], 'tokens', tostring(tokens), 'ts', tostring(nowMs))
+  redis.call('PEXPIRE', KEYS[1], ttlMs)
+  return {1, 0}
+end
+
+redis.call('HSET', KEYS[1], 'tokens', tostring(tokens), 'ts', tostring(nowMs))
+redis.call('PEXPIRE', KEYS[1], ttlMs)
+local needed = cost - tokens
+local retryAfter = math.max(1, math.ceil(needed / math.max(0.001, refillPerSec)))
+return {0, retryAfter}
+`;
+
+/**
+ * Atomic FIFO waiting room gate per (store_id, product_id).
+ * No extra client header is needed: identity is the authenticated user_id.
+ *
+ * KEYS[1] = active leases zset (member=user_id, score=leaseExpiryMs)
+ * KEYS[2] = waiting queue zset (member=user_id, score=seq)
+ * KEYS[3] = sequence counter key
+ * ARGV[1] = user_id
+ * ARGV[2] = capacity (max concurrent active users)
+ * ARGV[3] = nowMs
+ * ARGV[4] = leaseMs
+ * ARGV[5] = queueTtlMs
+ *
+ * Returns { admitted (1|0), queuePosition (0 if admitted, 1-based if queued), activeCount, queueDepth }.
+ */
+export const WAITING_ROOM_ENTER_LUA = `
+local userId = ARGV[1]
+local capacity = tonumber(ARGV[2])
+local nowMs = tonumber(ARGV[3])
+local leaseMs = tonumber(ARGV[4])
+local queueTtlMs = tonumber(ARGV[5])
+
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', nowMs)
+
+local activeScore = redis.call('ZSCORE', KEYS[1], userId)
+local activeCount = redis.call('ZCARD', KEYS[1])
+local queueLen = redis.call('ZCARD', KEYS[2])
+
+if activeScore ~= false then
+  redis.call('ZADD', KEYS[1], nowMs + leaseMs, userId)
+  redis.call('PEXPIRE', KEYS[1], math.max(queueTtlMs, leaseMs * 2))
+  return {1, 0, activeCount, queueLen}
+end
+
+local availableSlots = capacity - activeCount
+if availableSlots > 0 then
+  if queueLen == 0 then
+    redis.call('ZADD', KEYS[1], nowMs + leaseMs, userId)
+    redis.call('PEXPIRE', KEYS[1], math.max(queueTtlMs, leaseMs * 2))
+    return {1, 0, activeCount + 1, 0}
+  end
+  local rank = redis.call('ZRANK', KEYS[2], userId)
+  if rank ~= false and rank < availableSlots then
+    redis.call('ZREM', KEYS[2], userId)
+    redis.call('ZADD', KEYS[1], nowMs + leaseMs, userId)
+    redis.call('PEXPIRE', KEYS[1], math.max(queueTtlMs, leaseMs * 2))
+    return {1, 0, activeCount + 1, math.max(0, queueLen - 1)}
+  end
+end
+
+local existingScore = redis.call('ZSCORE', KEYS[2], userId)
+if existingScore == false then
+  local seq = redis.call('INCR', KEYS[3])
+  redis.call('PEXPIRE', KEYS[3], queueTtlMs)
+  redis.call('ZADD', KEYS[2], seq, userId)
+end
+redis.call('PEXPIRE', KEYS[2], queueTtlMs)
+
+local pos = redis.call('ZRANK', KEYS[2], userId)
+local finalQueueLen = redis.call('ZCARD', KEYS[2])
+return {0, (pos or 0) + 1, activeCount, finalQueueLen}
 `;

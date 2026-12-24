@@ -19,6 +19,10 @@ const LONG_RUNNING_SERVICES = [
   'notification',
   'gateway-1',
   'gateway-2',
+  'prometheus',
+  'loki',
+  'grafana',
+  'ops-copilot',
 ];
 const ONE_SHOT_SERVICES = ['redpanda-init', 'migrate'];
 

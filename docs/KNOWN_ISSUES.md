@@ -19,3 +19,17 @@ Open issues observed during testing whose root cause is not yet conclusively pro
 - **Data correctness impact:** None (`available=0`, `held=100`, `sold=0`, `oversell_violations_total=0` on every run).
 - **Mitigation applied:** Set `keepAliveTimeout = 65_000` and `headersTimeout = 66_000` on `gateway` and `inventory` servers (above Node's 5s default) so idle pre-opened connections are not closed during `eval/setup`.
 - **Status / root cause:** **Still unproven** without packet capture — do not classify as strictly client-side. It clusters on Run 01–02 right after pre-opening 500–1,000 raw TCP sockets across the Windows host <-> Docker Desktop TCP proxy <-> `gateway-1`, and `replicas` sums to `< 1000` / `< 500` on those runs. Re-test on the Linux live VM in Phase 3/6 and update with evidence.
+
+## 2. Slow checkout end-to-end throughput (`24–33 ops/s`) on single-box hot-product bursts
+
+- **Observed (`services/catalog/tests/integration/throughput.test.ts` P3, 2,000 checkouts → `CONFIRMED` on 1 hot stock row):**
+  - Phase 4.5 (`16` concurrent `payment-mock` webhook workers): **`83,440ms` (`24 ops/s`)**, `retries_503 = 0`.
+  - Phase 4.5 sequential webhook delivery (`task-1149`, interrupted later): **`59,722ms` (`33 ops/s`)**.
+  - Phase 5 (`task-1404`, `16` concurrent workers + consumer metrics callbacks): **`64,103ms` (`31 ops/s`)**, **`retries_503 = 79`** (recovered cleanly on retry).
+- **Probable causes (to be profiled in Phase 6 on multi-vCPU Linux):**
+  - All 2,000 checkouts contended on **one hot `stock` row** inside a single Testcontainers Postgres instance shared with `checkout`, `payment-mock`, `inventory`, `catalog`, and `notification`.
+  - Each checkout crosses multiple hops synchronously/asynchronously (`reserve` → `begin-payment` → `orders` tx → `outbox` → Redpanda → `payment-mock` → `pending_webhooks` polling → `gateway` HMAC webhook → `checkout` tx → `outbox` → Redpanda → `inventory` confirm → `outbox` → Redpanda → `checkout` `CONFIRMED`).
+  - `16` concurrent webhook workers worsened single-row contention compared to sequential delivery on the single-host test box.
+  - Note: `inventory` and `checkout` consumers currently process one row inside the batch transaction (unlike `catalog`'s coalesced `UNNEST` `batchHandler`).
+- **Data correctness impact:** None (`0` oversell, `0` duplicate charges, `2,000/2,000` reached `CONFIRMED`).
+- **Next step:** Profile per-hop latency under k6 on the AWS VM in Phase 6 before changing webhook worker concurrency or adding batched `confirm`/`order` handlers.

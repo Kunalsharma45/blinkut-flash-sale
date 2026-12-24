@@ -90,6 +90,13 @@ export interface IdempotentConsumerOptions {
    */
   onBatchDuplicates?: (ctx: ConsumerBatchPostCommitContext) => Promise<void>;
   onDlq?: (topic: string, reason: string) => void;
+  onResult?: (info: {
+    topic: string;
+    eventType: string;
+    outcome: 'ok' | 'duplicate' | 'error' | 'dlq';
+    durationSeconds: number;
+  }) => void;
+  onLag?: (topic: string, lagMessages: number) => void;
 }
 
 function headersMapToRecord(headers: Map<string, string>): Record<string, string> {
@@ -168,12 +175,37 @@ export class IdempotentConsumer {
       retryDelay: 250,
     });
 
+    if (this.options.onLag) {
+      this.consumer.on('consumer:lag', (lagOffsets) => {
+        for (const [topic, partitionLags] of lagOffsets.entries()) {
+          let total = 0n;
+          for (const partLag of partitionLags) {
+            if (partLag > 0n) {
+              total += partLag;
+            }
+          }
+          const num = total > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(total);
+          this.options.onLag?.(topic, num);
+        }
+      });
+      this.consumer.on('consumer:lag:error', (err) => {
+        this.options.logger.debug(
+          { err: err instanceof Error ? err.message : String(err) },
+          'consumer_lag_monitor_error',
+        );
+      });
+    }
+
     this.stream = await this.consumer.consume({
       topics: this.options.topics,
       mode: this.options.mode ?? 'earliest',
       autocommit: false,
       batch: this.batchSize,
     });
+
+    if (this.options.onLag) {
+      this.consumer.startLagMonitoring({ topics: this.options.topics }, 10_000);
+    }
 
     this.loopPromise = this.consumeLoop(this.stream);
   }
@@ -184,6 +216,13 @@ export class IdempotentConsumer {
     }
     this.running = false;
 
+    if (this.consumer && this.options.onLag) {
+      try {
+        this.consumer.stopLagMonitoring();
+      } catch {
+        // Ignore stop errors during shutdown.
+      }
+    }
     if (this.stream) {
       await this.stream.close();
       this.stream = null;
@@ -237,6 +276,21 @@ export class IdempotentConsumer {
     });
 
     this.options.onDlq?.(targetTopic, params.reason);
+    let eventType = 'unknown';
+    try {
+      const parsed = JSON.parse(params.rawValue) as { type?: unknown };
+      if (typeof parsed.type === 'string' && parsed.type.length > 0) {
+        eventType = parsed.type;
+      }
+    } catch {
+      // Malformed JSON envelope keeps eventType='unknown'.
+    }
+    this.options.onResult?.({
+      topic: params.sourceTopic,
+      eventType,
+      outcome: 'dlq',
+      durationSeconds: 0,
+    });
   }
 
   private async processEnvelope(
@@ -246,6 +300,7 @@ export class IdempotentConsumer {
     offset: bigint,
     headers: Record<string, string>,
   ): Promise<void> {
+    const startNs = process.hrtime.bigint();
     const duplicate = await withTransaction(this.options.pool, async (client) => {
       const inserted = await client.query<{ event_id: string }>(
         `INSERT INTO processed_events (event_id, topic, event_type)
@@ -283,6 +338,12 @@ export class IdempotentConsumer {
       if (this.options.onDuplicate) {
         await this.options.onDuplicate(postCtx);
       }
+      this.options.onResult?.({
+        topic,
+        eventType: envelope.type,
+        outcome: 'duplicate',
+        durationSeconds: 0,
+      });
       this.options.logger.info(
         {
           correlation_id: envelope.correlation_id,
@@ -300,11 +361,18 @@ export class IdempotentConsumer {
     if (this.options.afterCommit) {
       await this.options.afterCommit(postCtx);
     }
+    this.options.onResult?.({
+      topic,
+      eventType: envelope.type,
+      outcome: 'ok',
+      durationSeconds: Number(process.hrtime.bigint() - startNs) / 1_000_000_000,
+    });
   }
 
   private async processBatchFastPath(
     batch: MessagesBatch<string, string, string, string>,
   ): Promise<{ ok: boolean; attemptedEventIds: Set<string> }> {
+    const startNs = process.hrtime.bigint();
     const attemptedEventIds = new Set<string>();
     const parsedItems: Array<{
       envelope: EventEnvelope;
@@ -454,6 +522,27 @@ export class IdempotentConsumer {
       }
     }
 
+    if (this.options.onResult) {
+      const totalSec = Number(process.hrtime.bigint() - startNs) / 1_000_000_000;
+      const perItemSec = freshItems.length > 0 ? totalSec / freshItems.length : 0;
+      for (const dup of duplicateItems) {
+        this.options.onResult({
+          topic: batch.topic,
+          eventType: dup.envelope.type,
+          outcome: 'duplicate',
+          durationSeconds: 0,
+        });
+      }
+      for (const item of freshItems) {
+        this.options.onResult({
+          topic: batch.topic,
+          eventType: item.envelope.type,
+          outcome: 'ok',
+          durationSeconds: perItemSec,
+        });
+      }
+    }
+
     return { ok: true, attemptedEventIds };
   }
 
@@ -527,6 +616,12 @@ export class IdempotentConsumer {
               break;
             } catch (err) {
               lastError = err;
+              this.options.onResult?.({
+                topic: message.topic,
+                eventType: envelope.type,
+                outcome: 'error',
+                durationSeconds: 0,
+              });
               if (attempt < this.maxAttempts && this.running) {
                 const exp = Math.min(this.maxBackoffMs, this.baseBackoffMs * 2 ** (attempt - 1));
                 const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(exp * 0.2)));

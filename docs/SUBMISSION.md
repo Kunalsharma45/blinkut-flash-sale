@@ -1,0 +1,28 @@
+# Blinkut Flash Sale — Submission
+
+## Links (Verified 2026-12-24)
+
+| Item | URL | Status |
+| --- | --- | --- |
+| Live base URL | https://blinkut-kunal.duckdns.org | Running (AWS Sydney, `m7i-flex.large`, 2 vCPU, 8 GB RAM, Docker Compose + Caddy HTTPS) |
+| Repository | https://github.com/Kunalsharma45/blinkut-flash-sale | HTTP `200` |
+| API Docs (OpenAPI 3.1) | https://blinkut-kunal.duckdns.org/docs | HTTP `200` |
+| OpenAPI YAML | https://blinkut-kunal.duckdns.org/openapi.yaml | HTTP `200` |
+| Health Check | https://blinkut-kunal.duckdns.org/health/ready | HTTP `200` |
+
+## Public Endpoints
+
+- `GET /api/stores/:storeId/products` (public)
+- `POST /api/cart/reserve` (`Authorization: Bearer <JWT>`)
+- `POST /api/checkout` (`Authorization: Bearer <JWT>`, `Idempotency-Key`)
+- `GET /api/orders/:id` (`Authorization: Bearer <JWT>`)
+- `POST /api/payments/webhook` (`X-Signature: t=<unix>,v1=<hex HMAC-SHA256(PAYMENT_WEBHOOK_SECRET, "<t>.<raw body>")>`)
+- `POST /api/eval/setup` (unauthenticated behind `ENABLE_EVAL=true`, with `EVAL_MAX_STOCK` and `EVAL_MAX_USERS` limits)
+
+> Note: `PAYMENT_WEBHOOK_SECRET`, DB/Redis passwords, JWT secret, internal service token, Grafana password, and copilot auth password are stored only in the untracked server `.env` (never committed to git).
+
+## Observability & AI Ops (HTTPS Only, Password Protected)
+
+- Grafana dashboards: `https://blinkut-kunal.duckdns.org/grafana/` (password via `GRAFANA_ADMIN_PASSWORD` in `.env`)
+- Ops Copilot chat UI: `https://blinkut-kunal.duckdns.org/ops/` (basic auth via `OPS_COPILOT_PASSWORD` in `.env`)
+- Internal `/metrics`, `/internal/*`, and `/admin/*` endpoints are kept strictly on the private Docker network and are not exposed publicly.

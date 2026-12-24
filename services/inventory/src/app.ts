@@ -9,6 +9,7 @@ import {
   OutboxRelay,
   REDIS_KEYS,
   SERVICE_TOKEN_HEADER,
+  ServiceMetrics,
   SOLD_OUT_TTL_MS,
   SOLD_OUT_WRITE_LUA,
   TOPICS,
@@ -18,8 +19,10 @@ import {
   createPgPool,
   createServiceTokenPreHandler,
   insertOutboxEvent,
+  queryOutboxLagSeconds,
   registerHealthRoutes,
   registerHttpLogging,
+  registerHttpMetrics,
   signAccessToken,
   withTransaction,
   type PgPool,
@@ -203,6 +206,7 @@ export interface InventoryAppHandle {
 export async function createInventoryApp(config: InventoryConfig): Promise<InventoryAppHandle> {
   const logger = createLogger({ service: 'inventory', level: config.logLevel });
   const metrics = new InventoryMetrics(config.replicaId);
+  const serviceMetrics = new ServiceMetrics('inventory', config.replicaId);
 
   const pool = createPgPool({
     connectionString: config.databaseUrl,
@@ -410,6 +414,17 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
           }
           relay?.wake();
         },
+        onResult: (info) => {
+          serviceMetrics.recordConsumerMessage(
+            info.topic,
+            info.eventType,
+            info.outcome,
+            info.durationSeconds,
+          );
+        },
+        onLag: (topic, lag) => {
+          serviceMetrics.setConsumerLag(topic, lag);
+        },
       })
     : null;
 
@@ -419,6 +434,7 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
 
   const app = Fastify({ logger: false });
   registerHttpLogging(app, logger, 'inventory');
+  registerHttpMetrics(app, serviceMetrics);
 
   app.addHook('onSend', (_request, reply, payload, done) => {
     reply.header('x-inventory-replica', config.replicaId);
@@ -437,9 +453,16 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
     },
   });
 
-  app.get('/metrics', (_request, reply) =>
-    reply.type('text/plain; version=0.0.4; charset=utf-8').send(metrics.renderPrometheus()),
-  );
+  app.get('/metrics', async (_request, reply) => {
+    try {
+      serviceMetrics.setOutboxLagSeconds(await queryOutboxLagSeconds(pool));
+    } catch {
+      // Keep last known lag if DB query briefly fails.
+    }
+    return reply
+      .type('text/plain; version=0.0.4; charset=utf-8')
+      .send(`${metrics.renderPrometheus()}${serviceMetrics.renderPrometheus()}`);
+  });
 
   const serviceAuth = createServiceTokenPreHandler(config.internalServiceToken);
 
@@ -937,7 +960,12 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
       seeded.version,
     );
     try {
-      await redis.del(REDIS_KEYS.waitingRoom(storeId, productId));
+      await redis.del(
+        REDIS_KEYS.waitingRoom(storeId, productId),
+        REDIS_KEYS.waitingRoomActive(storeId, productId),
+        REDIS_KEYS.waitingRoomQueue(storeId, productId),
+        REDIS_KEYS.waitingRoomSeq(storeId, productId),
+      );
     } catch (err) {
       logger.warn(
         { err: err instanceof Error ? err.message : String(err) },

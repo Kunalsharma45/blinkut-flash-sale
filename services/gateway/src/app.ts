@@ -3,15 +3,19 @@ import { Agent as HttpAgent, request as httpRequest } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { resolve } from 'node:path';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import { Redis } from 'ioredis';
 import {
   CORRELATION_ID_HEADER,
   SERVICE_TOKEN_HEADER,
+  ServiceMetrics,
   createJwtAuthPreHandler,
   createLogger,
   registerHealthRoutes,
   registerHttpLogging,
+  registerHttpMetrics,
 } from '@blinkut/shared';
 import type { GatewayConfig } from './config.js';
+import { ReserveProtection } from './protection.js';
 
 function createRoundRobinPicker(urls: readonly string[]): () => string {
   let index = 0;
@@ -202,17 +206,46 @@ function createBoundedUpstreamQueue(options: {
 }
 
 /**
- * Minimal gateway (Fix #6): routing, JWT auth, exact raw-body preservation
- * (critical for webhook HMAC verification), and correlation_id propagation.
- * Rate limits and waiting room are added in Phase 5.
+ * API Gateway: routing, JWT auth, exact raw-body preservation (critical for
+ * webhook HMAC verification), correlation_id propagation, sold-out fast reject,
+ * Redis token-bucket rate limiting, and FIFO waiting room per store+product.
  */
-export async function createGatewayApp(config: GatewayConfig): Promise<FastifyInstance> {
+export async function createGatewayApp(
+  config: GatewayConfig,
+  externalMetrics?: ServiceMetrics,
+): Promise<FastifyInstance> {
   const logger = createLogger({ service: 'gateway', level: config.logLevel });
-  const app = Fastify({ logger: false, bodyLimit: 1_048_576 });
+  const metrics = externalMetrics ?? new ServiceMetrics('gateway', config.replicaId ?? 'gateway-1');
+  const app = Fastify({ logger: false, bodyLimit: 1_048_576, trustProxy: true });
 
   const maxSockets = config.upstreamMaxSockets ?? 128;
   const maxTotalInFlight = config.maxInFlightUpstream ?? 600;
   const queueTimeoutMs = config.upstreamQueueTimeoutMs ?? 5_000;
+
+  const redis = config.redisUrl
+    ? new Redis(config.redisUrl, {
+        protocol: 2,
+        maxRetriesPerRequest: 1,
+        commandTimeout: 500,
+        enableOfflineQueue: false,
+      })
+    : null;
+  redis?.on('error', (err) => {
+    logger.warn({ err: err.message }, 'gateway_redis_error');
+  });
+
+  const protection = redis
+    ? new ReserveProtection({
+        redis,
+        logger,
+        userCapacity: config.rateLimitUserCapacity ?? 50,
+        userRefillPerSec: config.rateLimitUserRefillPerSec ?? 20,
+        ipCapacity: config.rateLimitIpCapacity ?? 5_000,
+        ipRefillPerSec: config.rateLimitIpRefillPerSec ?? 2_000,
+        waitingRoomCapacity: config.waitingRoomCapacity ?? 600,
+        waitingRoomLeaseMs: config.waitingRoomLeaseMs ?? 10_000,
+      })
+    : null;
 
   // Bounded keep-alive upstream pools + explicit bounded queue with timeout.
   const httpAgent = new HttpAgent({ keepAlive: true, maxSockets, maxFreeSockets: maxSockets });
@@ -227,10 +260,18 @@ export async function createGatewayApp(config: GatewayConfig): Promise<FastifyIn
     upstreamQueue.clearAll();
     httpAgent.destroy();
     httpsAgent.destroy();
+    if (redis) {
+      redis.quit().then(
+        () => done(),
+        () => done(),
+      );
+      return;
+    }
     done();
   });
 
   registerHttpLogging(app, logger, 'gateway');
+  registerHttpMetrics(app, metrics);
 
   // Preserve exact raw bytes across all routes (never parse & re-serialize JSON).
   app.removeAllContentTypeParsers();
@@ -309,6 +350,11 @@ export async function createGatewayApp(config: GatewayConfig): Promise<FastifyIn
       await upstreamQueue.acquire(origin);
     } catch (err) {
       const code = err instanceof UpstreamQueueError ? err.code : 'OVERFLOW';
+      metrics.incCustomCounter(
+        'gateway_upstream_shed_429_total',
+        'Requests shed due to bounded upstream queue overflow or timeout.',
+        { cause: code.toLowerCase() },
+      );
       logger.warn({ target_url: targetUrl, queue_error: code }, 'gateway_upstream_shed_429');
       await reply.header('retry-after', '1').code(429).send({ error: 'overloaded' });
       return;
@@ -353,12 +399,87 @@ export async function createGatewayApp(config: GatewayConfig): Promise<FastifyIn
     }
   }
 
-  // Authenticated reserve -> round-robin inventory replicas
+  // Reserve check order (SPEC section 8): auth -> sold-out (409) -> rate limit -> waiting room -> database
   app.post('/api/cart/reserve', { preHandler: jwtAuth }, async (request, reply) => {
-    const base = pickInventory();
-    await proxyRequest(request, reply, `${base}/internal/cart/reserve`, {
-      includeAuthUser: true,
-    });
+    let storeId: string | undefined;
+    let productId: string | undefined;
+    if (protection && request.authUser) {
+      try {
+        const parsed = JSON.parse(getRawBufferBody(request.body).toString('utf8')) as {
+          store_id?: unknown;
+          product_id?: unknown;
+        };
+        if (typeof parsed.store_id === 'string' && typeof parsed.product_id === 'string') {
+          storeId = parsed.store_id;
+          productId = parsed.product_id;
+        }
+      } catch {
+        // Invalid JSON falls through to inventory for canonical 400.
+      }
+
+      // 2. Fast sold-out check (409 even to queued users; never grants stock).
+      if (storeId && productId && (await protection.isSoldOut(storeId, productId))) {
+        metrics.incCustomCounter(
+          'gateway_waiting_room_total',
+          'Waiting room and sold-out shortcut decisions.',
+          { outcome: 'sold_out' },
+        );
+        return reply.code(409).send({ error: 'sold_out' });
+      }
+
+      // 3. Token bucket rate limits (per user + high configurable per IP).
+      const rl = await protection.checkRateLimits(request.authUser.userId, request.ip);
+      if (!rl.allowed) {
+        metrics.incCustomCounter(
+          'gateway_rate_limited_total',
+          'Requests rejected by Redis token bucket rate limiter.',
+          { scope: rl.scope },
+        );
+        return reply
+          .header('retry-after', String(rl.retryAfterSec))
+          .code(429)
+          .send({ error: 'rate_limited', scope: rl.scope });
+      }
+
+      // 4. Waiting room per (store_id, product_id), engaged only above capacity.
+      if (storeId && productId) {
+        const wq = await protection.enterWaitingRoom(storeId, productId, request.authUser.userId);
+        metrics.setCustomGauge(
+          'waiting_room_queue_depth',
+          'Current waiting room queue depth.',
+          {},
+          wq.queueDepth,
+        );
+        if (!wq.admitted) {
+          metrics.incCustomCounter(
+            'gateway_waiting_room_total',
+            'Waiting room and sold-out shortcut decisions.',
+            { outcome: 'queued' },
+          );
+          return reply
+            .header('retry-after', String(wq.retryAfterSec))
+            .code(429)
+            .send({ error: 'queued', queue_position: wq.queuePosition });
+        }
+        metrics.incCustomCounter(
+          'gateway_waiting_room_total',
+          'Waiting room and sold-out shortcut decisions.',
+          { outcome: 'admitted' },
+        );
+      }
+    }
+
+    // 5. Forward to round-robin inventory replica; always free active waiting-room slot afterwards.
+    try {
+      const base = pickInventory();
+      await proxyRequest(request, reply, `${base}/internal/cart/reserve`, {
+        includeAuthUser: true,
+      });
+    } finally {
+      if (protection && storeId && productId && request.authUser) {
+        await protection.leaveWaitingRoom(storeId, productId, request.authUser.userId);
+      }
+    }
   });
 
   // Eval setup -> unauthenticated, gated strictly by ENABLE_EVAL=true

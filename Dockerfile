@@ -13,6 +13,7 @@ COPY services/checkout/package.json ./services/checkout/
 COPY services/catalog/package.json ./services/catalog/
 COPY services/payment-mock/package.json ./services/payment-mock/
 COPY services/notification/package.json ./services/notification/
+COPY services/ops-copilot/package.json ./services/ops-copilot/
 RUN pnpm install --frozen-lockfile
 
 COPY packages/shared ./packages/shared
@@ -23,7 +24,8 @@ RUN pnpm --filter @blinkut/shared build \
  && pnpm --filter @blinkut/gateway build \
  && pnpm --filter @blinkut/checkout build \
  && pnpm --filter @blinkut/payment-mock build \
- && pnpm --filter @blinkut/notification build
+ && pnpm --filter @blinkut/notification build \
+ && pnpm --filter @blinkut/ops-copilot build
 
 FROM node:24.24.0-slim AS migrator
 WORKDIR /app
@@ -141,3 +143,18 @@ COPY --from=build /app/services/notification/dist ./services/notification/dist
 USER node
 EXPOSE 3006
 CMD ["node", "services/notification/dist/server.js"]
+
+FROM node:24.24.0-slim AS ops-copilot
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages/shared/package.json ./packages/shared/
+COPY --from=build /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=build /app/packages/shared/dist ./packages/shared/dist
+COPY --from=build /app/services/ops-copilot/package.json ./services/ops-copilot/
+COPY --from=build /app/services/ops-copilot/node_modules ./services/ops-copilot/node_modules
+COPY --from=build /app/services/ops-copilot/dist ./services/ops-copilot/dist
+USER node
+EXPOSE 3008
+CMD ["node", "services/ops-copilot/dist/server.js"]

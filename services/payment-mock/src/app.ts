@@ -5,14 +5,17 @@ import {
   CORRELATION_ID_HEADER,
   IdempotentConsumer,
   OutboxRelay,
+  ServiceMetrics,
   TOPICS,
   createEventEnvelope,
   createLogger,
   createPgPool,
   createServiceTokenPreHandler,
   insertOutboxEvent,
+  queryOutboxLagSeconds,
   registerHealthRoutes,
   registerHttpLogging,
+  registerHttpMetrics,
   withTransaction,
   type PgPool,
 } from '@blinkut/shared';
@@ -76,6 +79,7 @@ export async function createPaymentMockApp(
   config: PaymentMockConfig,
 ): Promise<PaymentMockAppHandle> {
   const logger = createLogger({ service: 'payment-mock', level: config.logLevel });
+  const metrics = new ServiceMetrics('payment-mock', 'payment-mock-1');
 
   const pool = createPgPool({
     connectionString: config.databaseUrl,
@@ -149,6 +153,11 @@ export async function createPaymentMockApp(
         signal: AbortSignal.timeout(3_000),
       });
       if (resp.ok) {
+        metrics.incCustomCounter(
+          'payment_outcomes_total',
+          'Payment charge, void, refund, and webhook outcomes.',
+          { outcome: 'webhook_delivered' },
+        );
         await pool.query(
           `UPDATE pending_webhooks
            SET status = 'DELIVERED',
@@ -183,6 +192,11 @@ export async function createPaymentMockApp(
     }
 
     if (row.attempts >= row.max_attempts) {
+      metrics.incCustomCounter(
+        'payment_outcomes_total',
+        'Payment charge, void, refund, and webhook outcomes.',
+        { outcome: 'webhook_failed' },
+      );
       await pool.query(
         `UPDATE pending_webhooks
          SET status = 'FAILED',
@@ -319,11 +333,24 @@ export async function createPaymentMockApp(
             );
 
             const charge = inserted.rows[0];
-            if (!charge || !runtimeConfig.autoWebhooksEnabled) {
+            if (!charge) {
+              return;
+            }
+            metrics.incCustomCounter(
+              'payment_outcomes_total',
+              'Payment charge, void, refund, and webhook outcomes.',
+              { outcome: charge.status.toLowerCase() },
+            );
+            if (!runtimeConfig.autoWebhooksEnabled) {
               return;
             }
 
             if (Math.random() < runtimeConfig.droppedRate) {
+              metrics.incCustomCounter(
+                'payment_outcomes_total',
+                'Payment charge, void, refund, and webhook outcomes.',
+                { outcome: 'webhook_dropped' },
+              );
               logger.info(
                 { order_id: charge.order_id, correlation_id: charge.correlation_id },
                 'payment_mock_webhook_dropped',
@@ -422,6 +449,11 @@ export async function createPaymentMockApp(
             );
 
             if (tombstone.rowCount === 1) {
+              metrics.incCustomCounter(
+                'payment_outcomes_total',
+                'Payment charge, void, refund, and webhook outcomes.',
+                { outcome: 'voided' },
+              );
               return;
             }
 
@@ -467,6 +499,11 @@ export async function createPaymentMockApp(
               },
             });
             await insertOutboxEvent(client, TOPICS.PAYMENT_EVENTS, refundEnv);
+            metrics.incCustomCounter(
+              'payment_outcomes_total',
+              'Payment charge, void, refund, and webhook outcomes.',
+              { outcome: 'refunded' },
+            );
             return;
           }
 
@@ -512,12 +549,28 @@ export async function createPaymentMockApp(
               },
             });
             await insertOutboxEvent(client, TOPICS.PAYMENT_EVENTS, refundEnv);
+            metrics.incCustomCounter(
+              'payment_outcomes_total',
+              'Payment charge, void, refund, and webhook outcomes.',
+              { outcome: 'refunded' },
+            );
           }
         },
         afterCommit: () => {
           triggerWebhookWorker();
           relay?.wake();
           return Promise.resolve();
+        },
+        onResult: (info) => {
+          metrics.recordConsumerMessage(
+            info.topic,
+            info.eventType,
+            info.outcome,
+            info.durationSeconds,
+          );
+        },
+        onLag: (topic, lag) => {
+          metrics.setConsumerLag(topic, lag);
         },
       })
     : null;
@@ -531,6 +584,7 @@ export async function createPaymentMockApp(
 
   const app = Fastify({ logger: false });
   registerHttpLogging(app, logger, 'payment-mock');
+  registerHttpMetrics(app, metrics);
 
   registerHealthRoutes(app, {
     service: 'payment-mock',
@@ -539,6 +593,15 @@ export async function createPaymentMockApp(
         await pool.query('SELECT 1');
       },
     },
+  });
+
+  app.get('/metrics', async (_request, reply) => {
+    try {
+      metrics.setOutboxLagSeconds(await queryOutboxLagSeconds(pool));
+    } catch {
+      // Keep last known lag if DB query briefly fails.
+    }
+    return reply.type('text/plain; version=0.0.4; charset=utf-8').send(metrics.renderPrometheus());
   });
 
   const serviceAuth = createServiceTokenPreHandler(config.internalServiceToken);

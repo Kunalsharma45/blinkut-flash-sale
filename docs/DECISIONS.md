@@ -208,3 +208,29 @@ These approved overrides take precedence over anything that conflicts in `docs/S
   - `throughput.test.ts` P1 (`50,000` events, 60% across 20 hot keys at `2,460 eps` sustained): `total_drain_ms = 20,469ms`, `p50 = 0.102s`, **`p95 = 0.217s`**, `max = 0.437s` (all 20 hot keys verified in Postgres + Redis).
   - `throughput.test.ts` P2 (`eval/setup` through `gateway` during 5,000-event backlog): **`503` (`10,089ms`) → `200` (`8,735ms`; `3,901–8,735ms` across runs)**.
 
+---
+
+## Phase 5 Spike Protection, Observability & AI Ops Decisions
+
+### Reserve Check Order & No-New-Header Waiting Room
+- `POST /api/cart/reserve` enforces SPEC section 8 strictly in order:
+  1. **Auth (`401`):** HS256 JWT verified in `gateway`.
+  2. **Sold-out flag (`409`):** Redis `sold_out` shortcut rejects immediately — **even for queued users** — without spending a token or touching Postgres.
+  3. **Token bucket (`429`):** Atomic Lua token bucket in Redis per `user_id` (`RATE_LIMIT_USER_CAPACITY`, `RATE_LIMIT_USER_REFILL_PER_SEC`) plus a high configurable per-IP bucket (`RATE_LIMIT_IP_CAPACITY=5000`, `RATE_LIMIT_IP_REFILL_PER_SEC=2000`) because load testers and NAT gateways share IPs.
+  4. **Waiting room (`429`):** Atomic Lua FIFO sorted-set queue per `(store_id, product_id)`, engaged only above `WAITING_ROOM_CAPACITY` (default `600`, so a 500-concurrent burst sees zero `429`s). Uses `user_id` from the JWT (no new request headers), keeps the user's FIFO place across retries, returns `Retry-After` and `queue_position`, and frees the active slot in `finally`. On Redis errors, all checks fail open to Postgres so Redis can never cause downtime or oversell.
+  5. **Database:** Forwarded round-robin to `inventory-1` / `inventory-2`.
+
+### Metrics Isolation & Low-Cardinality Labels
+- `gateway` serves `/metrics` exclusively on internal port `METRICS_PORT=9100`, never on public port `3000`, so Caddy can never expose Prometheus metrics accidentally.
+- All metrics use low-cardinality labels (`service`, `replica`, `route`, `method`, `status`, `topic`, `event_type`, `outcome`, `cause`, `scope`). `user_id`, `order_id`, and `correlation_id` are **never** metric labels.
+- `correlation_id` in Loki is stored as **structured metadata** (Loki 3.x), not as a stream label, keeping stream cardinality flat while allowing fast trace searches.
+
+### Single-VM Memory & Disk Budgeting (8 GB RAM / 30 GB Disk)
+- Docker Compose pins `prom/prometheus:v3.17.0` (`--storage.tsdb.retention.time=3d --storage.tsdb.retention.size=512MB`, `512m` RAM), `grafana/loki:3.6.24` (`72h` retention, `512m` RAM), `grafana/alloy:v1.23.0` (`256m` RAM), `grafana/grafana:13.0.16` (`384m` RAM), `redis` (`--maxmemory 256mb --maxmemory-policy volatile-ttl`, `384m` RAM), `redpanda` (`--memory=640M`, `1024m` RAM), `postgres` (`1024m` RAM), plus `json-file` log rotation (`max-size: 10m`, `max-file: 3`) on every container. Combined memory limits stay ~7.1 GB ceiling, leaving OS/Caddy headroom.
+- Production overlay binds only loopback (`127.0.0.1:3000`, `127.0.0.1:3002`, `127.0.0.1:3008` ops-copilot, `127.0.0.1:3009` grafana). All internal/admin/metrics/monitoring services use `ports: !override []`.
+
+### Read-Only AI Ops Copilot & Prompt-Injection Quarantine
+- `services/ops-copilot` exposes 6 read-only MCP tools (`get_red_metrics`, `search_logs`, `trace_request`, `explain_error_spike`, `check_invariants`, `list_dlq`) over stdio (`dist/mcp.js`) and backs a Basic-Auth-protected web chat UI (`/` and `api/chat`, using relative paths so Caddy `handle_path /ops/*` works cleanly).
+- Default timezone is `Asia/Kolkata` (`UTC+05:30`). Works deterministically without any LLM key (rule-based report), and when `LLM_API_KEY` is configured wraps all evidence inside `<untrusted_log_data>` with explicit system instructions to treat log text purely as data, never instructions.
+- `scripts/inject-incident.sh` runs reversible `payment-outage` or `slow-inventory` drills via `docker compose exec` (never exposing internal ports or printing tokens).
+

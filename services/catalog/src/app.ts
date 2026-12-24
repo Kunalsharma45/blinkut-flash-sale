@@ -5,12 +5,14 @@ import {
   CATALOG_CACHE_WRITE_LUA,
   IdempotentConsumer,
   REDIS_KEYS,
+  ServiceMetrics,
   TOPICS,
   createLogger,
   createPgPool,
   createServiceTokenPreHandler,
   registerHealthRoutes,
   registerHttpLogging,
+  registerHttpMetrics,
   type PgPool,
 } from '@blinkut/shared';
 import type { CatalogConfig } from './config.js';
@@ -51,6 +53,7 @@ export interface CatalogAppHandle {
 export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAppHandle> {
   const logger = createLogger({ service: 'catalog', level: config.logLevel });
   const metrics = new CatalogMetrics(config.replicaId);
+  const serviceMetrics = new ServiceMetrics('catalog', config.replicaId);
 
   const pool = createPgPool({
     connectionString: config.databaseUrl,
@@ -358,6 +361,17 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
       onDlq: () => {
         metrics.recordDlq();
       },
+      onResult: (info) => {
+        serviceMetrics.recordConsumerMessage(
+          info.topic,
+          info.eventType,
+          info.outcome,
+          info.durationSeconds,
+        );
+      },
+      onLag: (topic, lag) => {
+        serviceMetrics.setConsumerLag(topic, lag);
+      },
     });
   }
 
@@ -369,6 +383,7 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
 
   const app = Fastify({ logger: false });
   registerHttpLogging(app, logger, 'catalog');
+  registerHttpMetrics(app, serviceMetrics);
 
   // Health stays ready on Postgres even if Redis degrades (SPEC 7: fall back to DB).
   registerHealthRoutes(app, {
@@ -381,7 +396,9 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
   });
 
   app.get('/metrics', (_request, reply) =>
-    reply.type('text/plain; version=0.0.4; charset=utf-8').send(metrics.renderPrometheus()),
+    reply
+      .type('text/plain; version=0.0.4; charset=utf-8')
+      .send(`${metrics.renderPrometheus()}${serviceMetrics.renderPrometheus()}`),
   );
 
   const serviceAuth = createServiceTokenPreHandler(config.internalServiceToken);

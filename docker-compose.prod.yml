@@ -3,8 +3,11 @@
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tools run --rm seed
 #
-# Uses Compose `ports: !override` so only gateway-1/gateway-2 bind loopback ports
-# for Caddy/nginx TLS termination, and Postgres/Redis/Redpanda/inventory expose no host ports.
+# Uses Compose `ports: !override` so only gateway-1/gateway-2, ops-copilot, and
+# grafana bind loopback ports for Caddy HTTPS termination. Postgres, Redis,
+# Redpanda, inventory, catalog, checkout, payment-mock, notification,
+# Prometheus, Loki, and Alloy expose NO host ports (and /metrics lives on
+# internal gateway port 9100 only).
 
 services:
   postgres:
@@ -22,6 +25,12 @@ services:
   inventory-2:
     ports: !override []
 
+  prometheus:
+    ports: !override []
+
+  loki:
+    ports: !override []
+
   gateway-1:
     ports: !override
       - "127.0.0.1:3000:3000"
@@ -29,6 +38,14 @@ services:
   gateway-2:
     ports: !override
       - "127.0.0.1:3002:3000"
+
+  ops-copilot:
+    ports: !override
+      - "127.0.0.1:3008:3008"
+
+  grafana:
+    ports: !override
+      - "127.0.0.1:3009:3000"
 
   seed:
     profiles: ["tools"]

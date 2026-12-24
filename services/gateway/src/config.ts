@@ -14,6 +14,14 @@ const GatewayEnvSchema = z.object({
   CATALOG_URL: z.string().optional(),
   CATALOG_URLS: z.string().optional(),
   OPENAPI_PATH: z.string().optional(),
+  REDIS_URL: z.string().optional(),
+  METRICS_PORT: positiveIntFromEnv(9100),
+  RATE_LIMIT_USER_CAPACITY: positiveIntFromEnv(50),
+  RATE_LIMIT_USER_REFILL_PER_SEC: positiveIntFromEnv(20),
+  RATE_LIMIT_IP_CAPACITY: positiveIntFromEnv(5_000),
+  RATE_LIMIT_IP_REFILL_PER_SEC: positiveIntFromEnv(2_000),
+  WAITING_ROOM_CAPACITY: positiveIntFromEnv(600),
+  WAITING_ROOM_LEASE_MS: positiveIntFromEnv(10_000),
   UPSTREAM_TIMEOUT_MS: positiveIntFromEnv(15_000),
   GATEWAY_UPSTREAM_MAX_SOCKETS: positiveIntFromEnv(128),
   GATEWAY_MAX_INFLIGHT_UPSTREAM: positiveIntFromEnv(600),
@@ -33,6 +41,14 @@ export interface GatewayConfig {
   catalogUrl?: string;
   catalogUrls?: string[];
   openApiPath?: string;
+  redisUrl?: string;
+  metricsPort?: number;
+  rateLimitUserCapacity?: number;
+  rateLimitUserRefillPerSec?: number;
+  rateLimitIpCapacity?: number;
+  rateLimitIpRefillPerSec?: number;
+  waitingRoomCapacity?: number;
+  waitingRoomLeaseMs?: number;
   upstreamTimeoutMs?: number;
   upstreamMaxSockets?: number;
   maxInFlightUpstream?: number;
@@ -69,6 +85,14 @@ export function loadGatewayConfig(
     catalogUrl: catalogUrls[0],
     catalogUrls: catalogUrls.length > 0 ? catalogUrls : undefined,
     openApiPath: env.OPENAPI_PATH,
+    redisUrl: env.REDIS_URL || undefined,
+    metricsPort: env.METRICS_PORT,
+    rateLimitUserCapacity: env.RATE_LIMIT_USER_CAPACITY,
+    rateLimitUserRefillPerSec: env.RATE_LIMIT_USER_REFILL_PER_SEC,
+    rateLimitIpCapacity: env.RATE_LIMIT_IP_CAPACITY,
+    rateLimitIpRefillPerSec: env.RATE_LIMIT_IP_REFILL_PER_SEC,
+    waitingRoomCapacity: env.WAITING_ROOM_CAPACITY,
+    waitingRoomLeaseMs: env.WAITING_ROOM_LEASE_MS,
     upstreamTimeoutMs: env.UPSTREAM_TIMEOUT_MS,
     upstreamMaxSockets: env.GATEWAY_UPSTREAM_MAX_SOCKETS,
     maxInFlightUpstream: env.GATEWAY_MAX_INFLIGHT_UPSTREAM,

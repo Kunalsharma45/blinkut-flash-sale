@@ -1,0 +1,21 @@
+{
+  "name": "@blinkut/ops-copilot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/server.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/server.js",
+    "mcp": "node dist/mcp.js",
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
+  },
+  "dependencies": {
+    "@blinkut/shared": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "fastify": "5.12.10",
+    "pino": "10.4.0",
+    "zod": "4.6.7"
+  }
+}

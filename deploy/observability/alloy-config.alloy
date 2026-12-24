@@ -1,0 +1,62 @@
+discovery.docker "blinkut" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "blinkut" {
+  targets = discovery.docker.blinkut.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    regex         = "blinkut"
+    action        = "keep"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+}
+
+loki.source.docker "blinkut" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.blinkut.output
+  forward_to = [loki.process.pino.receiver]
+}
+
+loki.process "pino" {
+  forward_to = [loki.write.local.receiver]
+
+  stage.json {
+    expressions = {
+      level          = "level",
+      log_service    = "service",
+      correlation_id = "correlation_id",
+    }
+  }
+
+  stage.labels {
+    values = {
+      level = "",
+    }
+  }
+
+  # Keep high-cardinality correlation_id in structured metadata, never as a stream label.
+  stage.structured_metadata {
+    values = {
+      correlation_id = "",
+      log_service    = "",
+    }
+  }
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

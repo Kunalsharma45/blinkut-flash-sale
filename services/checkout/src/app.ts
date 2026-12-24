@@ -6,6 +6,7 @@ import {
   IdempotentConsumer,
   OutboxRelay,
   SERVICE_TOKEN_HEADER,
+  ServiceMetrics,
   TOPICS,
   buildPartitionKey,
   createEventEnvelope,
@@ -13,8 +14,10 @@ import {
   createPgPool,
   createServiceTokenPreHandler,
   insertOutboxEvent,
+  queryOutboxLagSeconds,
   registerHealthRoutes,
   registerHttpLogging,
+  registerHttpMetrics,
   uuidv5,
   withTransaction,
   type PgPool,
@@ -110,6 +113,7 @@ export interface CheckoutAppHandle {
 
 export async function createCheckoutApp(config: CheckoutConfig): Promise<CheckoutAppHandle> {
   const logger = createLogger({ service: 'checkout', level: config.logLevel });
+  const metrics = new ServiceMetrics('checkout', 'checkout-1');
 
   const pool = createPgPool({
     connectionString: config.databaseUrl,
@@ -398,6 +402,17 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
           relay?.wake();
           return Promise.resolve();
         },
+        onResult: (info) => {
+          metrics.recordConsumerMessage(
+            info.topic,
+            info.eventType,
+            info.outcome,
+            info.durationSeconds,
+          );
+        },
+        onLag: (topic, lag) => {
+          metrics.setConsumerLag(topic, lag);
+        },
       })
     : null;
 
@@ -485,6 +500,17 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
           relay?.wake();
           return Promise.resolve();
         },
+        onResult: (info) => {
+          metrics.recordConsumerMessage(
+            info.topic,
+            info.eventType,
+            info.outcome,
+            info.durationSeconds,
+          );
+        },
+        onLag: (topic, lag) => {
+          metrics.setConsumerLag(topic, lag);
+        },
       })
     : null;
 
@@ -497,6 +523,7 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
 
   const app = Fastify({ logger: false, bodyLimit: 1_048_576 });
   registerHttpLogging(app, logger, 'checkout');
+  registerHttpMetrics(app, metrics);
 
   // Preserve exact raw bytes across all routes so HMAC webhook verification
   // always inspects the original wire payload without JSON re-serialization.
@@ -512,6 +539,15 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
         await pool.query('SELECT 1');
       },
     },
+  });
+
+  app.get('/metrics', async (_request, reply) => {
+    try {
+      metrics.setOutboxLagSeconds(await queryOutboxLagSeconds(pool));
+    } catch {
+      // Keep last known lag if DB query briefly fails.
+    }
+    return reply.type('text/plain; version=0.0.4; charset=utf-8').send(metrics.renderPrometheus());
   });
 
   const serviceAuth = createServiceTokenPreHandler(config.internalServiceToken);

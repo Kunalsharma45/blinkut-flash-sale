@@ -2,11 +2,13 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
   IdempotentConsumer,
+  ServiceMetrics,
   TOPICS,
   createLogger,
   createPgPool,
   registerHealthRoutes,
   registerHttpLogging,
+  registerHttpMetrics,
   type PgPool,
 } from '@blinkut/shared';
 import type { NotificationConfig } from './config.js';
@@ -21,6 +23,7 @@ export async function createNotificationApp(
   config: NotificationConfig,
 ): Promise<NotificationAppHandle> {
   const logger = createLogger({ service: 'notification', level: config.logLevel });
+  const metrics = new ServiceMetrics('notification', 'notification-1');
 
   const pool = createPgPool({
     connectionString: config.databaseUrl,
@@ -71,6 +74,17 @@ export async function createNotificationApp(
             'notification_recorded',
           );
         },
+        onResult: (info) => {
+          metrics.recordConsumerMessage(
+            info.topic,
+            info.eventType,
+            info.outcome,
+            info.durationSeconds,
+          );
+        },
+        onLag: (topic, lag) => {
+          metrics.setConsumerLag(topic, lag);
+        },
       })
     : null;
 
@@ -80,6 +94,7 @@ export async function createNotificationApp(
 
   const app = Fastify({ logger: false });
   registerHttpLogging(app, logger, 'notification');
+  registerHttpMetrics(app, metrics);
 
   registerHealthRoutes(app, {
     service: 'notification',
@@ -89,6 +104,10 @@ export async function createNotificationApp(
       },
     },
   });
+
+  app.get('/metrics', (_request, reply) =>
+    reply.type('text/plain; version=0.0.4; charset=utf-8').send(metrics.renderPrometheus()),
+  );
 
   await app.ready();
 

@@ -114,6 +114,9 @@ export interface CheckoutAppHandle {
 export async function createCheckoutApp(config: CheckoutConfig): Promise<CheckoutAppHandle> {
   const logger = createLogger({ service: 'checkout', level: config.logLevel });
   const metrics = new ServiceMetrics('checkout', 'checkout-1');
+  metrics.seedHttp('/internal/checkout', 'POST', 503);
+  metrics.seedHttp('/internal/checkout', 'POST', 500);
+  metrics.seedHttp('/internal/payments/webhook', 'POST', 500);
   for (const outcome of [
     'confirmed',
     'cancelled_timeout',

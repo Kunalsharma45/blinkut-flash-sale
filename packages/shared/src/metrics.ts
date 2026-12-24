@@ -89,6 +89,20 @@ export class ServiceMetrics {
     entry.state.buckets[idx] = (entry.state.buckets[idx] ?? 0) + 1;
   }
 
+  seedHttp(route: string, method: string, status: number): void {
+    this.incCounter(
+      this.httpRequests,
+      {
+        service: this.service,
+        replica: this.replica,
+        route: route || 'unmatched',
+        method,
+        status: String(status),
+      },
+      0,
+    );
+  }
+
   recordHttp(route: string, method: string, status: number, durationSeconds: number): void {
     const normalizedRoute = route || 'unmatched';
     this.incCounter(this.httpRequests, {

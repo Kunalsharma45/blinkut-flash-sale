@@ -216,6 +216,9 @@ export async function createGatewayApp(
 ): Promise<FastifyInstance> {
   const logger = createLogger({ service: 'gateway', level: config.logLevel });
   const metrics = externalMetrics ?? new ServiceMetrics('gateway', config.replicaId ?? 'gateway-1');
+  metrics.seedHttp('/api/checkout', 'POST', 503);
+  metrics.seedHttp('/api/cart/reserve', 'POST', 503);
+  metrics.seedHttp('/api/cart/reserve', 'POST', 429);
   const app = Fastify({ logger: false, bodyLimit: 1_048_576, trustProxy: true });
 
   const maxSockets = config.upstreamMaxSockets ?? 128;

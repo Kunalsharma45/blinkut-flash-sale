@@ -182,6 +182,28 @@ async function main() {
   }
   console.log('[ok] Compose dependency isolation and prod host-port restrictions verified.');
 
+  // 1b. Verify every long-running service has restart policy 'unless-stopped'
+  //     and one-shot services have 'no' (survives server reboot).
+  for (const svc of [...CORE_SERVICES, ...OBS_SERVICES]) {
+    const cid = compose(['ps', '-aq', svc]);
+    const policy = execFileSync('docker', ['inspect', '-f', '{{.HostConfig.RestartPolicy.Name}}', cid], {
+      encoding: 'utf8',
+    }).trim();
+    if (policy !== 'unless-stopped') {
+      throw new Error(`Service '${svc}' restart policy is '${policy}', expected 'unless-stopped'`);
+    }
+  }
+  for (const svc of ONE_SHOT_SERVICES) {
+    const cid = compose(['ps', '-aq', svc]);
+    const policy = execFileSync('docker', ['inspect', '-f', '{{.HostConfig.RestartPolicy.Name}}', cid], {
+      encoding: 'utf8',
+    }).trim();
+    if (policy !== 'no' && policy !== '') {
+      throw new Error(`One-shot '${svc}' restart policy is '${policy}', expected 'no'`);
+    }
+  }
+  console.log('[ok] All 17 long-running services use restart: unless-stopped (one-shots use no).');
+
   // 2. Wait for every service to reach healthy/running.
   const initial = await waitForAllHealthy();
   for (const s of [...initial.core, ...initial.obs]) {

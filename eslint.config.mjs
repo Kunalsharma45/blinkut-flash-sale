@@ -8,6 +8,8 @@ export default tseslint.config(
       '**/node_modules/**',
       '**/coverage/**',
       'load/results/**',
+      'load/*.js',
+      'load/lib/*.js',
     ],
   },
   js.configs.recommended,

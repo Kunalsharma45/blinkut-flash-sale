@@ -1,14 +1,52 @@
 # blinkut-flash-sale
 
-Festival flash-sale core for **Blinkut**: zero-oversell inventory (PostgreSQL authority), transactional outbox + Redpanda, idempotent consumers, saga checkout (Phase 3), CQRS catalog read model (Phase 4), spike protection & observability (Phase 5).
+Festival flash-sale core for **Blinkut**: zero-oversell inventory (PostgreSQL authority), transactional outbox + Redpanda, idempotent consumers, saga checkout, CQRS catalog read model, spike protection, observability & AI Ops Copilot, k6 load suite, and chaos tests.
 
 ## Live Deployment
 
 - **Live API:** https://blinkut-kunal.duckdns.org
 - **API Docs (OpenAPI 3.1):** https://blinkut-kunal.duckdns.org/docs
 - **Health Check:** https://blinkut-kunal.duckdns.org/health/ready
+- **Grafana:** `https://blinkut-kunal.duckdns.org/grafana/` (password protected)
+- **Ops Copilot:** `https://blinkut-kunal.duckdns.org/ops/` (Basic Auth protected)
 - **Repository:** https://github.com/Kunalsharma45/blinkut-flash-sale
 - **Submission Details:** [docs/SUBMISSION.md](docs/SUBMISSION.md)
+
+## Architecture
+
+```mermaid
+flowchart LR
+  C["Clients / k6"] -->|HTTPS| Caddy["Caddy TLS"]
+  Caddy --> GW1["gateway-1 (:3000)"]
+  Caddy --> GW2["gateway-2 (:3002)"]
+  Caddy -->|/grafana/*| G["Grafana (:3009)"]
+  Caddy -->|/ops/*| OC["ops-copilot (:3008)"]
+
+  GW1 & GW2 -->|"auth -> sold-out -> RL -> WQ"| R[("Redis 8")]
+  GW1 & GW2 -->|/api/stores/:id/products| CAT["catalog-1 & catalog-2"]
+  GW1 & GW2 -->|/api/cart/reserve| INV["inventory-1 & inventory-2"]
+  GW1 & GW2 -->|/api/checkout, webhook, orders| CHK["checkout"]
+
+  INV --> PG_I[("inventory_db")]
+  CHK --> PG_C[("checkout_db")]
+  CAT --> PG_CAT[("catalog_db")]
+  CAT --> R
+  PM["payment-mock"] --> PG_P[("payment_mock_db")]
+  NTF["notification"] --> PG_N[("notification_db")]
+
+  INV & CHK & PM -->|"outbox relay"| RP[("Redpanda (Kafka API)")]
+  RP -->|"inventory.events"| CAT
+  RP -->|"inventory.commands"| INV
+  RP -->|"inventory.events / payment.events"| CHK
+  RP -->|"payment.commands"| PM
+  RP -->|"checkout.events"| NTF
+  PM -->|"signed HMAC webhook"| GW1
+
+  PROM["Prometheus"] -->|scrape /metrics| GW1 & GW2 & INV & CAT & CHK & PM & NTF
+  ALLOY["Grafana Alloy"] -->|Docker JSON logs| LOKI[("Loki")]
+  G --> PROM & LOKI
+  OC -->|read-only MCP| PROM & LOKI & INV & RP
+```
 
 ## One-Command Start (from a clean clone)
 
@@ -18,63 +56,120 @@ Requires Docker (running) and Node.js `24.x`:
 node scripts/start.mjs
 ```
 
-This creates `.env` from `.env.example` if missing, builds and starts Postgres 18, Redis 8, Redpanda v26.3.2, runs one-shot topic init + isolated per-service DB migrations, starts 2 `inventory` replicas and 2 `gateway` replicas, and waits until every service is healthy (avoiding Compose v5's `--wait` error on `restart: "no"` one-shot services).
+Starts core application services first (Postgres 18, Redis 8, Redpanda v26.3.2, `redpanda-init`, `migrate`, 2 `inventory`, 2 `catalog`, `checkout`, `payment-mock`, `notification`, 2 `gateway`), waits until healthy, then starts observability (`prometheus`, `loki`, `alloy`, `grafana`, `ops-copilot`) independently so monitoring failures never block the storefront API.
+
+All **17 long-running services** use `restart: unless-stopped` (verified in CI `stack-smoke`); one-shot init jobs (`redpanda-init`, `migrate`) use `restart: "no"`. Confirm Docker itself starts on reboot on the server with `sudo systemctl is-enabled docker`.
 
 - Gateway 1: `http://localhost:3000`
 - Gateway 2: `http://localhost:3002`
+- Ops Copilot: `http://localhost:3008`
+- Grafana: `http://localhost:3009/grafana/`
 - Stop stack: `docker compose down` (add `-v` to wipe volumes)
 
 ## Seed Data
 
-Creates 500 dark stores (`store-001`..`store-500`), 20 hot products (`prod-01`..`prod-20`), and **50,000 total units** (5 units per store-product pair), idempotently:
+Creates 500 dark stores (`store-001`..`store-500`), 20 hot products (`prod-01`..`prod-20`), and **50,000 total units** (5 units per store-product pair), emitting `stock.seeded` events idempotently:
 
 ```bash
 pnpm install
 pnpm seed
 ```
 
-Pass `-- --reset` to reset stock with incremented `version` and `epoch`.
-
-With the production overlay (no host port required on Postgres):
+Pass `-- --reset` to reset stock with incremented `version` and `epoch`. Under the production overlay (no host port on Postgres):
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tools run --rm seed
 ```
 
-## Tests & Checks
+## Tests & Chaos Checks
 
 ```bash
 pnpm typecheck
 pnpm lint
 pnpm build
-pnpm test              # unit tests
-pnpm test:integration  # Testcontainers (real Postgres 18, Redis 8, Redpanda)
+pnpm test              # unit tests (11 files, 35 tests)
+pnpm test:integration  # Testcontainers: Postgres 18, Redis 8, Redpanda (includes chaos tests)
 ```
 
-To run Test 1 twenty times consecutively against the live Compose stack (requires `ENABLE_EVAL=true` in `.env` when starting the stack):
+Live Compose chaos script (restarts `inventory` consumers, `checkout` outbox relay, and `redpanda`, then checks DB invariants):
 
 ```bash
-pnpm test:1:20x
+COMPOSE_ARGS="-f docker-compose.yml -f docker-compose.prod.yml" ./chaos/run-chaos.sh
 ```
 
-## Current Phase Status
+See [chaos/README.md](chaos/README.md) for automated Testcontainers chaos scenarios (`services/checkout/tests/integration/chaos.test.ts`).
 
-- **Phase 0 & 1:** Monorepo, `@blinkut/shared` (logger, correlation ID, event envelope, advisory-locked outbox relay, idempotent consumer with `onDuplicate` cache-repair hook, JWT/service-token auth, migrations, Redis versioned sold-out Lua scripts), Compose, CI.
-- **Phase 2:** `inventory` (2 replicas, strict reservation-first lock order, epoch isolation, versioned sold-out sentinel, TTL sweeper, invariant auditor, `/api/eval/setup`), minimal `gateway` (2 replicas, JWT auth, raw-body proxy, `correlation_id`, round-robin, bounded upstream queue), 50,000-unit seed script.
-  - Note: `POST /api/eval/setup` cannot wait for the `catalog` read model until `catalog` is built in Phase 4.
-- **Phase 3:** `checkout` (deterministic `uuidv5` order IDs, idempotent checkout with non-poisoned `503` + circuit breaker, single-file raw-byte HMAC webhook adapter, 60s timeout sweeper emitting `payment.void.requested`, saga event consumers), `payment-mock` (idempotent charges/`VOIDED` tombstones & refunds, durable `pending_webhooks`, `payment.events` outbox, private admin config with `autoWebhooksEnabled` default `ON`), `notification`, `inventory` command consumer, Tests 3–6 (incl. `6e–6g`), `docker-compose.prod.yml` (`ports: !override`, containerized `seed`), crash recovery matrix in `docs/DECISIONS.md`.
-- **Phase 4:** `catalog` (2 replicas, CQRS read model, Redis version-guarded cache with single-flight/SWR/jitter/DB fallback, Fix #2 duplicate cache repair, `read_model_lag_seconds`), `eval/setup` synchronous wait for `catalog`, `seed` emitting 10,000 `stock.seeded` events, DLQ CLI (`pnpm dlq list|replay`), catalog offset-0 replay CLI (`pnpm replay:catalog`, Fix #3 clearing `processed_events`), 16 event JSON Schemas in `docs/events/` (incl. `payment.void.requested`), OpenAPI 3.1 in `docs/openapi.yaml` served at `/docs`, Tests 7–10.
-- **Phase 5:** Spike protection in `gateway` (auth → sold-out `409` → Redis token bucket per user + high per-IP → FIFO waiting room per `store_id+product_id` above capacity), Prometheus + Loki + Grafana Alloy + provisioned dashboards, `services/ops-copilot` (6 read-only MCP tools + Basic-Auth chat UI in `Asia/Kolkata`, works with or without an LLM key), `scripts/inject-incident.sh`, memory limits & log retention sized for 8 GB RAM / 30 GB disk.
+## Load Testing with k6 (Phase 6)
+
+Scripts in [load/](load/) count `409` (sold out) and `429` (broken down by `rate_limit (user)`, `rate_limit (ip)`, `waiting_room`, `overloaded`, `other`) separately from unexpected errors:
+
+- `load/smoke.js` — quick grader smoke check (health, browse, optional reserve → checkout → order poll)
+- `load/browse.js` — catalog browse across 500 stores
+- `load/hot-product.js` — one store, one product hammer on `POST /api/cart/reserve`
+- `load/full-checkout.js` — end-to-end reserve → checkout → terminal order status
+- `load/spike.js` — sudden burst on one store + product (30% browse / 70% reserve)
+
+### Install k6 on Windows
+
+```powershell
+winget install k6 --source winget
+```
+
+Or via Chocolatey: `choco install k6`. Verify with `k6 version`.
+
+### Run Against Live Server (from a separate machine)
+
+```powershell
+mkdir load\results -Force | Out-Null
+
+# 1. Smoke
+k6 run -e BASE_URL=https://blinkut-kunal.duckdns.org load/smoke.js | Tee-Object load/results/smoke-live.txt
+
+# 2. Browse (500 stores)
+k6 run -e BASE_URL=https://blinkut-kunal.duckdns.org -e TARGET_RPS=300 -e DURATION=30s load/browse.js | Tee-Object load/results/browse-live.txt
+
+# 3. Hot-product hammer (one store, one product)
+k6 run -e BASE_URL=https://blinkut-kunal.duckdns.org -e STORE_ID=k6-hot-store -e PRODUCT_ID=k6-hot-prod -e STOCK=500 -e USERS=1000 -e TARGET_RPS=300 -e DURATION=20s load/hot-product.js | Tee-Object load/results/hot-product-live.txt
+
+# 4. Full checkout saga
+k6 run -e BASE_URL=https://blinkut-kunal.duckdns.org -e STORE_ID=k6-chk-store -e PRODUCT_ID=k6-chk-prod -e ORDER_COUNT=100 -e STOCK=100 -e VUS=20 load/full-checkout.js | Tee-Object load/results/full-checkout-live.txt
+
+# 5. Spike (30% browse / 70% reserve on one product)
+k6 run -e BASE_URL=https://blinkut-kunal.duckdns.org -e STORE_ID=k6-spike-store -e PRODUCT_ID=k6-spike-prod -e STOCK=200 -e USERS=1500 -e BASE_RPS=50 -e SPIKE_RPS=600 -e SPIKE_DURATION=15s load/spike.js | Tee-Object load/results/spike-live.txt
+```
+
+### Check Oversell Count on the Server (After Every Run)
+
+```bash
+cd ~/blinkut-flash-sale
+docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T inventory-1 node -e \
+  "fetch('http://127.0.0.1:3001/internal/audit',{headers:{'x-service-token':process.env.INTERNAL_SERVICE_TOKEN}}).then(async r=>console.log(JSON.stringify(await r.json(),null,2)))"
+```
+
+Expected: `"oversell_violations_total": 0` and `"violations": []`.
+
+> **Single-IP note:** `gateway` defaults to `RATE_LIMIT_IP_CAPACITY=5000` and `RATE_LIMIT_IP_REFILL_PER_SEC=2000`. Loads above `2,000 req/s` from one IP will show up under `429 rate_limit (ip)`. Temporarily raise those in server `.env` only when measuring raw backend ceiling from one IP, then restore them.
 
 ## Incident Drill (Ops Copilot Demo)
 
 ```bash
-# Default local Compose
-./scripts/inject-incident.sh payment-outage 45
-./scripts/inject-incident.sh slow-inventory 45
-
-# Production overlay
-COMPOSE_ARGS="-f docker-compose.yml -f docker-compose.prod.yml" ./scripts/inject-incident.sh payment-outage 45
+COMPOSE_ARGS="-f docker-compose.yml -f docker-compose.prod.yml" ./scripts/inject-incident.sh payment-outage 90
+COMPOSE_ARGS="-f docker-compose.yml -f docker-compose.prod.yml" ./scripts/inject-incident.sh slow-inventory 45
 ```
 
-Prints exact `Asia/Kolkata` and UTC timestamps and restores settings automatically on exit. Then ask the Ops Copilot (`http://localhost:3008` locally, or `https://<host>/ops/` in prod): `"why did checkout errors spike at <HH:MM>?"`.
+Prints exact `Asia/Kolkata` and UTC timestamps and restores settings automatically on exit.
+
+## Measured Results (Honest Status)
+
+- **CI (`ubuntu-latest`, ephemeral Testcontainers / Compose — NOT live Sydney VM numbers):**
+  - 50,000 stock events (60% across 20 hot keys): `2,499 eps`, `p50=0.02s`, `p95=0.035s`, `max=0.111s` (run `51563545946`).
+  - 2,000 checkouts → `CONFIRMED`: `12,710ms` (`157 ops/s`), `retries_503=0` on `ubuntu-latest` (`51563545946`); `64–83s` (`24–31 ops/s`) locally on Docker Desktop (see [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)).
+  - Ops Copilot live CI drills (`51581869674`): `no-incident` (`none`, `high`), `payment-outage` (`payment_outage`, `high`, `http_5xx=0`, `payment_failed=3`, `webhook_dropped=3`, `cancelled_timeout=3`, `orders_stuck_pending=3`), `slow-inventory` (`slow_inventory`, `high`, `http_5xx=3`).
+- **Live AWS Sydney VM (`m7i-flex.large`, 2 vCPU, 8 GB RAM):** No k6 load tests have been run by the agent. Save raw outputs in [load/results/](load/results/).
+
+## Known Limitations
+
+See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md):
+1. Intermittent `read ECONNRESET` on early runs of 500/1,000-way bursts against Windows Docker Desktop (0 data loss, 0 server errors; unproven root cause).
+2. Slow single-box hot-key checkout throughput (`24–31 ops/s` on local Docker Desktop vs `157 ops/s` on `ubuntu-latest`).
+3. Single Redpanda broker and single Postgres instance (no multi-AZ HA).

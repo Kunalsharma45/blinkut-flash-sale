@@ -129,6 +129,41 @@ jobs:
           done
           node scripts/ci-copilot-drills.mjs 2>&1 | tee -a test-reports/stack-smoke-raw.log
 
+      - name: Validate k6 scripts and run k6 smoke test
+        id: k6_smoke
+        shell: bash
+        run: |
+          set -o pipefail
+          for f in smoke browse hot-product full-checkout spike; do
+            docker run --rm -v "$PWD/load:/load:ro" grafana/k6:2.4.0 inspect "/load/${f}.js" >/dev/null
+            echo "[ok] k6 inspect /load/${f}.js"
+          done
+          docker run --rm --network host -v "$PWD/load:/load:ro" \
+            -e BASE_URL=http://127.0.0.1:3000 \
+            -e RUN_EVAL_FLOW=true \
+            grafana/k6:2.4.0 run /load/smoke.js 2>&1 | tee -a test-reports/stack-smoke-raw.log
+
+      - name: Restart Redpanda broker and verify recovery + zero oversell
+        id: broker_chaos
+        shell: bash
+        run: |
+          set -o pipefail
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml restart redpanda
+          for i in $(seq 1 30); do
+            cid=$(docker compose -f docker-compose.yml -f docker-compose.prod.yml ps -aq redpanda)
+            health=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null || echo missing)
+            if [ "$health" = "healthy" ]; then break; fi
+            sleep 2
+          done
+          docker run --rm --network host -v "$PWD/load:/load:ro" \
+            -e BASE_URL=http://127.0.0.1:3000 \
+            -e SMOKE_STORE_ID=k6-post-restart-store \
+            -e SMOKE_PRODUCT_ID=k6-post-restart-prod \
+            -e RUN_EVAL_FLOW=true \
+            grafana/k6:2.4.0 run /load/smoke.js 2>&1 | tee -a test-reports/stack-smoke-raw.log
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T inventory-1 node -e \
+            "fetch('http://127.0.0.1:3001/internal/audit',{headers:{'x-service-token':process.env.INTERNAL_SERVICE_TOKEN}}).then(async r=>{const b=await r.json();console.log(JSON.stringify(b));if(!r.ok||b.oversell_violations_total!==0)process.exit(1);})" 2>&1 | tee -a test-reports/stack-smoke-raw.log
+
       - name: Capture sanitized stack status & logs
         if: always()
         shell: bash
@@ -141,7 +176,7 @@ jobs:
             docker compose -f docker-compose.yml -f docker-compose.prod.yml logs --no-color --tail 40 || true
           } >> test-reports/stack-smoke-raw.log 2>&1
           EXIT_CODE=0
-          if [ "${{ steps.stack_up.outcome }}" != "success" ] || [ "${{ steps.smoke.outcome }}" != "success" ] || [ "${{ steps.drills.outcome }}" != "success" ]; then
+          if [ "${{ steps.stack_up.outcome }}" != "success" ] || [ "${{ steps.smoke.outcome }}" != "success" ] || [ "${{ steps.drills.outcome }}" != "success" ] || [ "${{ steps.k6_smoke.outcome }}" != "success" ] || [ "${{ steps.broker_chaos.outcome }}" != "success" ]; then
             EXIT_CODE=1
           fi
           node scripts/ci-summarize-integration.mjs test-reports/stack-smoke-raw.log test-reports/stack-smoke-sanitized.log "$EXIT_CODE"

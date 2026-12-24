@@ -240,3 +240,18 @@ These approved overrides take precedence over anything that conflicts in `docs/S
 - **Alloy `v1.23.0`:** River syntax requires `//` comments (line 49 `#` failed `alloy validate`), and the image has `/usr/bin/bash` without `wget`/`curl`. Replaced the comment and added a bash `/dev/tcp/127.0.0.1/12345` `/-/ready` healthcheck.
 - **Core vs monitoring isolation:** Zero core/app services depend on observability services, and `alloy`/`grafana`/`ops-copilot` depend on `prometheus`/`loki`/`inventory-1` using `service_started` (never `service_healthy`). `scripts/start.mjs` starts core services first, waits until healthy, and then starts observability separately (warning only on failure). CI's `stack-smoke` job boots the full production-overlay stack on `ubuntu-latest` and asserts 0 restarts, all 9 Prometheus targets `up`, Alloy→Loki log ingestion, Grafana dashboard provisioning, Ops Copilot auth/response, and prod port isolation.
 
+---
+
+## Phase 6 Load Testing, Chaos Recovery & Reboot Safety Decisions
+
+### k6 Metrics & Single-IP 429 Classification
+- All 5 scripts in `load/` (`smoke.js`, `browse.js`, `hot-product.js`, `full-checkout.js`, `spike.js`) share `load/lib/common.js`, configure `http.expectedStatuses(200, 409, 429)` so `409` and `429` are counted strictly separately from unexpected errors, and classify every `429` body by cause: `rate_limit (user)`, `rate_limit (ip)`, `waiting_room`, `overloaded`, or `other`.
+- `load/full-checkout.js` uses `exec.scenario.iterationInTest` (never VU-local `__ITER`) so every concurrent order under `shared-iterations` gets a unique user token and `Idempotency-Key`.
+
+### Chaos Finding: `pending_webhooks` Retry Window Too Short for `checkout` Restarts
+- **Bug caught by `Chaos 2` (`services/checkout/tests/integration/chaos.test.ts`):** When `checkout` restarted while `payment-mock` held 12 paid webhooks, all 12 flipped permanently to `FAILED` (`last_error: 'http_503'`) because `pending_webhooks.max_attempts` defaulted to `5` (`200ms–1.6s` backoff = only `~3.0s` total retry window — shorter than a real `checkout` restart + Kafka rebalance).
+- **Fix:** Added [004_pending_webhooks_max_attempts.sql](../services/payment-mock/migrations/004_pending_webhooks_max_attempts.sql) raising the default `max_attempts` to `10` (`~26s` total retry window with `5s` cap). `Chaos 2` now recovers 12/12 orders to `CONFIRMED` with zero violations.
+
+### Reboot Persistence
+- All 17 long-running services in `docker-compose.yml` use `restart: unless-stopped`; both one-shot services (`redpanda-init`, `migrate`) use `restart: "no"`. Enforced in CI by `scripts/ci-stack-smoke.mjs` via `docker inspect HostConfig.RestartPolicy.Name`.
+

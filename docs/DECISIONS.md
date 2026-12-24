@@ -234,3 +234,9 @@ These approved overrides take precedence over anything that conflicts in `docs/S
 - Default timezone is `Asia/Kolkata` (`UTC+05:30`). Works deterministically without any LLM key (rule-based report), and when `LLM_API_KEY` is configured wraps all evidence inside `<untrusted_log_data>` with explicit system instructions to treat log text purely as data, never instructions.
 - `scripts/inject-incident.sh` runs reversible `payment-outage` or `slow-inventory` drills via `docker compose exec` (never exposing internal ports or printing tokens).
 
+### Observability Image Validation & Startup Isolation
+- **Prometheus `v3.17.0`:** kingpin boolean flags use `--[no-]web.enable-lifecycle`, not `--web.enable-lifecycle=false` (which crash-looped Prometheus on deploy with `unexpected false`). Removed the flag so lifecycle reload stays disabled by default.
+- **Loki `3.6.24`:** distroless image contains no `sh`, `wget`, or `curl`. Removed the broken `wget` container healthcheck and verify `GET /ready` over HTTP from peer containers / CI smoke tests. Config verified with `loki -verify-config`.
+- **Alloy `v1.23.0`:** River syntax requires `//` comments (line 49 `#` failed `alloy validate`), and the image has `/usr/bin/bash` without `wget`/`curl`. Replaced the comment and added a bash `/dev/tcp/127.0.0.1/12345` `/-/ready` healthcheck.
+- **Core vs monitoring isolation:** Zero core/app services depend on observability services, and `alloy`/`grafana`/`ops-copilot` depend on `prometheus`/`loki`/`inventory-1` using `service_started` (never `service_healthy`). `scripts/start.mjs` starts core services first, waits until healthy, and then starts observability separately (warning only on failure). CI's `stack-smoke` job boots the full production-overlay stack on `ubuntu-latest` and asserts 0 restarts, all 9 Prometheus targets `up`, Alloy→Loki log ingestion, Grafana dashboard provisioning, Ops Copilot auth/response, and prod port isolation.
+

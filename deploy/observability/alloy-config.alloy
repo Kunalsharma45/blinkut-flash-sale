@@ -46,7 +46,7 @@ loki.process "pino" {
     }
   }
 
-  # Keep high-cardinality correlation_id in structured metadata, never as a stream label.
+  // Keep high-cardinality correlation_id in structured metadata, never as a stream label.
   stage.structured_metadata {
     values = {
       correlation_id = "",

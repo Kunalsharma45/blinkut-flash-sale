@@ -541,7 +541,7 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=3d
       - --storage.tsdb.retention.size=512MB
-      - --web.enable-lifecycle=false
+      # Lifecycle reload API is disabled by default in Prometheus (kingpin uses --no-web.enable-lifecycle, never =false).
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
@@ -568,12 +568,7 @@ services:
     volumes:
       - ./deploy/observability/loki-config.yml:/etc/loki/loki-config.yml:ro
       - lokidata:/loki
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3100/ready"]
-      interval: 10s
-      timeout: 3s
-      retries: 15
-      start_period: 15s
+    # grafana/loki:3.6.24 is distroless (no sh, wget, or curl), so readiness is probed over HTTP externally.
     networks:
       - blinkut_net
 
@@ -593,7 +588,17 @@ services:
       - alloydata:/var/lib/alloy/data
     depends_on:
       loki:
-        condition: service_healthy
+        condition: service_started
+    healthcheck:
+      test:
+        - CMD
+        - /usr/bin/bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/12345 && printf "GET /-/ready HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && read -r line <&3 && [[ "$$line" == *"200"* ]]'
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
     networks:
       - blinkut_net
 
@@ -619,9 +624,9 @@ services:
       - grafanadata:/var/lib/grafana
     depends_on:
       prometheus:
-        condition: service_healthy
+        condition: service_started
       loki:
-        condition: service_healthy
+        condition: service_started
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
       interval: 10s
@@ -659,11 +664,11 @@ services:
       - "127.0.0.1:3008:3008"
     depends_on:
       prometheus:
-        condition: service_healthy
+        condition: service_started
       loki:
-        condition: service_healthy
+        condition: service_started
       inventory-1:
-        condition: service_healthy
+        condition: service_started
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3008/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 10s

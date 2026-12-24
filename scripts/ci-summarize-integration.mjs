@@ -48,7 +48,7 @@ writeFileSync(sanitizedPath, sanitized, 'utf8');
 
 const lines = sanitized.split(/\r?\n/);
 const highlights = lines.filter((line) =>
-  /(^\s*FAIL\s+|AssertionError|^\s*error\s*:|Uncaught Exception|Unhandled Errors|^\s*Test Files\s+|^\s*Tests\s+\d+|^\s*Errors\s+\d+|^\s*Duration\s+|originated in|code:\s*'|ECONNREFUSED|ECONNRESET|TypeError:)/i.test(
+  /(^\s*FAIL\s+|AssertionError|^\s*error\s*:|Uncaught Exception|Unhandled Errors|^\s*Test Files\s+|^\s*Tests\s+\d+|^\s*Errors\s+\d+|^\s*Duration\s+|originated in|code:\s*'|ECONNREFUSED|ECONNRESET|TypeError:|DRILL_|Timed out waiting|Expected |Got type=|Noise route)/i.test(
     line,
   ),
 );

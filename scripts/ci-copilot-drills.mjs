@@ -166,6 +166,15 @@ async function evalSetupAndReserve(storeId, productId, count) {
   return reservations;
 }
 
+function emitCiAnnotation(level, title, message) {
+  const safe = String(message)
+    .replace(/%/g, '%25')
+    .replace(/\r/g, '%0D')
+    .replace(/\n/g, '%0A')
+    .slice(0, 900);
+  console.log(`::${level} title=${title}::${safe}`);
+}
+
 async function main() {
   const envMap = readEnvFile(resolve('.env'));
   const copilotUser = envMap.get('OPS_COPILOT_USER') ?? 'admin';
@@ -180,19 +189,21 @@ async function main() {
     authHeader,
     `why did checkout errors spike at ${baselineTime}?`,
   );
-  console.log('DRILL_NO_INCIDENT', JSON.stringify({
+  const baselineSummary = JSON.stringify({
     incident_type: baseline.incident_type,
     confidence: baseline.confidence,
     numbers: baseline.numbers,
     what_happened: baseline.what_happened,
-  }));
+  });
+  console.log('DRILL_NO_INCIDENT', baselineSummary);
   assertNoNoiseLogs(baseline, 'no-incident');
   if (baseline.incident_type !== 'none') {
-    throw new Error(`Expected incident_type='none', got '${baseline.incident_type}': ${baseline.what_happened}`);
+    throw new Error(`DRILL_FAILED [no-incident]: Expected incident_type='none', got '${baseline.incident_type}': ${baseline.what_happened} | key_logs=${JSON.stringify(baseline.key_log_lines)}`);
   }
   if (baseline.numbers.http_5xx !== 0 || baseline.numbers.http_429 !== 0) {
-    throw new Error(`Expected 0 HTTP errors in no-incident case, got ${JSON.stringify(baseline.numbers)}`);
+    throw new Error(`DRILL_FAILED [no-incident]: Expected 0 HTTP errors, got ${JSON.stringify(baseline.numbers)}`);
   }
+  emitCiAnnotation('notice', 'Drill 0 no-incident', baselineSummary);
 
   // Drill 1: payment-outage with REAL orders (matches scripts/inject-incident.sh payment-outage)
   const payStartTime = currentIstHm();
@@ -240,7 +251,7 @@ async function main() {
     60_000,
     3_000,
   );
-  console.log('DRILL_PAYMENT_OUTAGE', JSON.stringify({
+  const paySummary = JSON.stringify({
     incident_type: payReport.incident_type,
     confidence: payReport.confidence,
     numbers: payReport.numbers,
@@ -248,11 +259,13 @@ async function main() {
     likely_cause: payReport.likely_cause,
     corr_count: payReport.evidence.correlation_ids.length,
     key_logs: payReport.key_log_lines.length,
-  }));
+  });
+  console.log('DRILL_PAYMENT_OUTAGE', paySummary);
   assertNoNoiseLogs(payReport, 'payment-outage');
   if (payReport.confidence !== 'high' && payReport.confidence !== 'medium') {
-    throw new Error(`Expected high/medium confidence for payment-outage, got ${payReport.confidence}`);
+    throw new Error(`DRILL_FAILED [payment-outage]: Expected high/medium confidence, got ${payReport.confidence}`);
   }
+  emitCiAnnotation('notice', 'Drill 1 payment-outage', paySummary);
 
   // Reset Prometheus & Loki so Drill 2 runs in an uncontaminated -2m..+5m window.
   compose(['rm', '-sf', 'prometheus', 'loki']);
@@ -317,7 +330,7 @@ async function main() {
     60_000,
     3_000,
   );
-  console.log('DRILL_SLOW_INVENTORY', JSON.stringify({
+  const invSummary = JSON.stringify({
     incident_type: invReport.incident_type,
     confidence: invReport.confidence,
     numbers: invReport.numbers,
@@ -325,15 +338,19 @@ async function main() {
     likely_cause: invReport.likely_cause,
     corr_count: invReport.evidence.correlation_ids.length,
     key_logs: invReport.key_log_lines.length,
-  }));
+  });
+  console.log('DRILL_SLOW_INVENTORY', invSummary);
   assertNoNoiseLogs(invReport, 'slow-inventory');
   if (invReport.confidence !== 'high' && invReport.confidence !== 'medium') {
-    throw new Error(`Expected high/medium confidence for slow-inventory, got ${invReport.confidence}`);
+    throw new Error(`DRILL_FAILED [slow-inventory]: Expected high/medium confidence, got ${invReport.confidence}`);
   }
+  emitCiAnnotation('notice', 'Drill 2 slow-inventory', invSummary);
   console.log('[ok] All 3 Ops Copilot full-stack drills passed (no-incident, payment-outage, slow-inventory).');
 }
 
 main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
+  const msg = err instanceof Error ? err.message : String(err);
+  emitCiAnnotation('error', 'Ops Copilot drill failed', msg);
+  console.error(msg);
   process.exit(1);
 });

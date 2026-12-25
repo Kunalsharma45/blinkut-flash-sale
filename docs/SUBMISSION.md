@@ -26,3 +26,7 @@
 - Grafana dashboards: `https://blinkut-kunal.duckdns.org/grafana/` (password via `GRAFANA_ADMIN_PASSWORD` in `.env`)
 - Ops Copilot chat UI: `https://blinkut-kunal.duckdns.org/ops/` (basic auth via `OPS_COPILOT_PASSWORD` in `.env`)
 - Internal `/metrics`, `/internal/*`, and `/admin/*` endpoints are kept strictly on the private Docker network and are not exposed publicly.
+
+## Bonus Features (Verified Live)
+
+- **Restock suggestions** (`GET /api/ops/restock-suggestions` and `/ops/` table, Basic Auth protected, derived strictly from `stock.confirmed` events in `catalog_db`): verified live on `https://blinkut-kunal.duckdns.org` with `10` confirmed sales producing `available=5`, `minutes_to_stockout=30`, `suggested_qty=5`.

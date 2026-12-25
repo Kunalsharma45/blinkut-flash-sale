@@ -29,7 +29,7 @@ export interface ReplayCatalogResult {
 }
 
 async function clearCatalogRedisKeys(redis: Redis): Promise<void> {
-  for (const pattern of ['blinkut:v1:catalog:*', 'blinkut:v1:catalog_store:*']) {
+  for (const pattern of ['blinkut:v1:catalog:*', 'blinkut:v1:catalog_store*']) {
     let cursor = '0';
     do {
       const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', '500');

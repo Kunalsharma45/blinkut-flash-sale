@@ -268,3 +268,17 @@ These approved overrides take precedence over anything that conflicts in `docs/S
 ### Inventory Shutdown Guard (`redis.quit()`)
 - While running `catalog.test.ts`, Test 7 caught `redis.quit()` throwing `Stream isn't writeable and enableOfflineQueue options is false` when `inventory` closed before `ioredis` finished connecting, skipping `pool.end()`. `services/inventory/src/app.ts` now calls `redis.quit()` only when `redis.status === 'ready'` and falls back to `redis.disconnect()`.
 
+---
+
+## Browse Throughput Optimization Decisions (Post-Sydney `sydney-browse-1000`)
+
+### Catalog Pre-Serialized Store JSON + Version-Checked Set (Eliminating 20× `HGET` + 21× `JSON.parse`)
+- `sydney-browse-1000.txt` capped at `537.8 req/s` (`p50=509.5 ms`, `p95=1013.6 ms`, `max=15584.8 ms`, `108` errors, `429=0`, `400` maxVUs saturated) while `hot-product` reached `825.2 req/s` (`p50=7.4 ms`).
+- Profiling Redis `INFO commandstats` locally revealed every catalog browse hit ran `1 GET` + `20` pipelined `HGET`s (`overlayNewerProductHashes`) + `21` `JSON.parse()` calls + `1` `JSON.stringify()` call, plus a 5s SWR Postgres refresh across 500 stores (`21.05` Redis calls per request).
+- **Fix:** `catalog` now stores the exact pre-serialized JSON response at `blinkut:v1:catalog_store_json:<storeId>` (distinct key name avoids rolling-deploy format collision with legacy entries) and returns it directly from a single Redis `GET` with zero `HGET`, `JSON.parse`, or `JSON.stringify` on cache hits. Writes bump `blinkut:v1:catalog_store_ver:<storeId>` and `DEL` the store key; misses use `CATALOG_STORE_CACHE_SET_LUA` to refuse caching if a stock write occurred mid-query.
+
+### Gateway `<= 1 s` Micro-Cache & Single-Flight Coalescing
+- Added a bounded LRU in-memory micro-cache (`GATEWAY_BROWSE_CACHE_TTL_MS=1000`, strictly validated `0..1000 ms`, `GATEWAY_BROWSE_CACHE_MAX_ENTRIES=2000`) plus per-`storeId` single-flight request coalescing in `services/gateway/src/app.ts` for `GET /api/stores/:storeId/products`.
+- Worst-case stock freshness stays within `2 s` (`~0.16 s` typical read-model lag + `<= 1.0 s` gateway cache TTL). `POST /api/eval/setup` invalidates that `store_id` on the same gateway immediately after returning `200`.
+- **Honest tradeoff:** On uniform `500`-store traffic at `1,000 req/s` across 2 gateways (`1 req/s/store/gateway`), a `<= 1 s` TTL gets few cache hits; removing `catalog`'s 20× `HGET` / 21× `JSON.parse` is what lifts uniform throughput (`+76%` locally, `2.0×` lower p95), while the `1 s` gateway micro-cache + coalescing handles hot-store spikes and concurrent bursts (`~9,150–9,790 req/s` locally, `8` Redis `GET`s total over 8s).
+

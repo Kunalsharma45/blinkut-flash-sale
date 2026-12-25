@@ -26,6 +26,17 @@ const GatewayEnvSchema = z.object({
   GATEWAY_UPSTREAM_MAX_SOCKETS: positiveIntFromEnv(128),
   GATEWAY_MAX_INFLIGHT_UPSTREAM: positiveIntFromEnv(600),
   GATEWAY_UPSTREAM_QUEUE_TIMEOUT_MS: positiveIntFromEnv(5_000),
+  GATEWAY_BROWSE_CACHE_TTL_MS: z.preprocess(
+    (v) => (v === undefined || v === '' ? '1000' : v),
+    z
+      .string()
+      .regex(/^\d+$/, { error: 'must be a non-negative integer' })
+      .transform((v) => Number.parseInt(v, 10))
+      .refine((v) => Number.isSafeInteger(v) && v >= 0 && v <= 1_000, {
+        error: 'GATEWAY_BROWSE_CACHE_TTL_MS must be between 0 and 1000 ms',
+      }),
+  ),
+  GATEWAY_BROWSE_CACHE_MAX_ENTRIES: positiveIntFromEnv(2_000),
 });
 
 export interface GatewayConfig {
@@ -53,6 +64,8 @@ export interface GatewayConfig {
   upstreamMaxSockets?: number;
   maxInFlightUpstream?: number;
   upstreamQueueTimeoutMs?: number;
+  browseCacheTtlMs?: number;
+  browseCacheMaxEntries?: number;
 }
 
 export function loadGatewayConfig(
@@ -97,5 +110,7 @@ export function loadGatewayConfig(
     upstreamMaxSockets: env.GATEWAY_UPSTREAM_MAX_SOCKETS,
     maxInFlightUpstream: env.GATEWAY_MAX_INFLIGHT_UPSTREAM,
     upstreamQueueTimeoutMs: env.GATEWAY_UPSTREAM_QUEUE_TIMEOUT_MS,
+    browseCacheTtlMs: env.GATEWAY_BROWSE_CACHE_TTL_MS,
+    browseCacheMaxEntries: env.GATEWAY_BROWSE_CACHE_MAX_ENTRIES,
   };
 }

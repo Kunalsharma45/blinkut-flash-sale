@@ -38,3 +38,30 @@ k6 run -e BASE_URL=https://blinkut-kunal.duckdns.org load/spike.js | Tee-Object 
 - **`hot-product.js` client oversell check:** `PASS (500 <= 500 stock)`.
 - **`full-checkout.js` order outcomes (10% mock failure rate):** `CONFIRMED=89`, `CANCELLED=11`, `REFUNDED=0`, `STILL_PENDING=0`.
 - **Thresholds that failed (3 of 4 scripts):** `browse.js` (`361.9 ms` vs `300 ms`), `hot-product.js` (`1900.6 ms` vs `300 ms`), and `full-checkout.js` (`399.5 ms` vs `300 ms`). All runs had **`0` (`0.00%`) unexpected errors** and **`0` HTTP `429` sheds**. (Note: DB oversell audit count was not included in the uploaded `*-live.txt` files; always record it alongside future runs.)
+
+### Live AWS Sydney VM — Same-Region Load (Second Sydney EC2 Instance)
+
+Raw k6 outputs committed **unchanged**: [sydney-browse-500.txt](sydney-browse-500.txt), [sydney-browse-1000.txt](sydney-browse-1000.txt), [sydney-hot-500.txt](sydney-hot-500.txt), [sydney-hot-1000.txt](sydney-hot-1000.txt).
+
+| Script | Total HTTP Reqs | Throughput | Overall p50 / p95 / max | Endpoint p95 | 200 OK | 409 Sold Out | 429 Shed | Unexpected Errors | Latency Threshold |
+|---|---|---|---|---|---|---|---|---|---|
+| `browse.js` (`500 req/s`, `30s`, 500 stores) | `17644` | `441.1 req/s` | `20.8` / `277.9` / `1878.2 ms` | browse `277.9 ms` | `17644` | `0` | `0` | `0` (`0.00%`) | **PASS** (`277.9 ms < 300 ms`) |
+| `browse.js` (`1000 req/s`, `30s`, 500 stores) | `21511` | `537.8 req/s` | `509.5` / `1013.6` / `15584.8 ms` | browse `1013.6 ms` | `21403` | `0` | `0` | `108` (`0.50%`) | **FAIL** (`blinkut_browse_duration`) |
+| `hot-product.js` (`500 req/s`, `30s`, stock `500`, users `1000`) | `17321` | `432.9 req/s` | `1.5` / `338.7` / `2413.9 ms` | reserve `338.8 ms` | `500` | `16820` | `0` | `0` (`0.00%`) | **FAIL** (`blinkut_reserve_duration`) |
+| `hot-product.js` (`1000 req/s`, `30s`, stock `500`, users `1000`) | `33345` | `825.2 req/s` | `7.4` / `275.7` / `3454.5 ms` | reserve `275.8 ms` | `500` | `32844` | `0` | `0` (`0.00%`) | **PASS** (`275.8 ms < 300 ms`) |
+
+- **Warnings seen at `1,000 req/s`:** `browse.js` hit `Insufficient VUs, reached 400 active VUs` (`maxVUs=400`), capping offered load near `538 req/s` once average latency climbed past `~740 ms`; `hot-product.js` hit `Insufficient VUs, reached 600 active VUs` (`maxVUs=600`).
+- **What caused the `108` browse errors:** `sydney-browse-1000.txt` does not record individual HTTP status codes because the old `load/lib/common.js` collapsed all non-`200/409/429` outcomes into `blinkut_unexpected_errors` (now broken out by `503/502/504/500/404/net(0)/other`). Because `429` was `0` (not the `5 s` gateway queue timeout) and `max=15584.8 ms` sits directly above `UPSTREAM_TIMEOUT_MS=15000`, the evidence strongly points to upstream timeouts returning `503 upstream_unavailable` when `catalog` saturated the 2-vCPU VM.
+- **Root bottleneck found:** Unlike `hot-product` (`825.2 req/s`, `p50=7.4 ms` via one Redis sold-out check), every `catalog` browse hit previously executed `1 GET` + **`20 HGET` pipelined calls** + **`21 JSON.parse()`** + **`1 JSON.stringify()`** plus a 5-second SWR Postgres refresh across 500 stores.
+
+### Local Browse Benchmark — Before vs After (1 Gateway + 1 Catalog, Redis 8, Postgres 18, `logLevel: silent`, 64 conc, 8s)
+
+| Scenario | Throughput | p50 / p95 / max | Redis Calls | Calls/Req |
+|---|---:|---|---|---:|
+| **BEFORE** `uniform_500_stores` | `1,337.9 req/s` | `39.49` / `92.54` / `165.55 ms` | `214,400 HGET`, `10,720 GET`, `500 SET` | `21.05` |
+| **AFTER** `uniform_500_stores` (catalog raw JSON only, `gw_cache=0ms`) | `2,355.6 req/s` | `23.25` / `46.25` / `152.96 ms` | `18,961 GET` (`0 HGET`, `0 SET`) | `1.00` |
+| **AFTER** `uniform_500_stores` (catalog + `gw_cache=1000ms`, run 1 / run 2) | `6,384.8` / `6,947.0 req/s` | `7.53/26.40` / `7.11/23.36 ms` | `3,585` / `3,716 GET`, `2 SET`, `2 EVAL` | `0.07` |
+| **BEFORE** `hot_1_store` | `1,806.2 req/s` | `33.73` / `48.86` / `93.52 ms` | `289,840 HGET`, `14,492 GET`, `2 SET` | `21.00` |
+| **AFTER** `hot_1_store` (catalog + `gw_cache=1000ms`, run 1 / run 2) | `9,794.2` / `9,146.6 req/s` | `6.15/9.62` / `6.38/11.13 ms` | `8 GET` (`1/s`) | `0.0001` |
+
+*(Local desktop micro-benchmarks with `logLevel: silent` — NOT live Sydney VM numbers. Re-run `sydney-browse-1000.txt` after deploying to measure the new live VM ceiling.)*

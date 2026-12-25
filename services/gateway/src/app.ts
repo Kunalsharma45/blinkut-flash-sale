@@ -224,6 +224,56 @@ export async function createGatewayApp(
   const maxSockets = config.upstreamMaxSockets ?? 128;
   const maxTotalInFlight = config.maxInFlightUpstream ?? 600;
   const queueTimeoutMs = config.upstreamQueueTimeoutMs ?? 5_000;
+  const browseCacheTtlMs = Math.min(1_000, Math.max(0, config.browseCacheTtlMs ?? 1_000));
+  const browseCacheMaxEntries = Math.max(1, config.browseCacheMaxEntries ?? 2_000);
+
+  interface BrowseCacheEntry {
+    body: Buffer;
+    contentType: string;
+    expiresAtMs: number;
+  }
+  interface BrowseFetchResult {
+    status: number;
+    contentType: string;
+    body: Buffer;
+    retryAfter?: string;
+  }
+  const browseCache = new Map<string, BrowseCacheEntry>();
+  const browseInFlight = new Map<string, Promise<BrowseFetchResult>>();
+
+  function getBrowseCache(storeId: string): BrowseCacheEntry | undefined {
+    const entry = browseCache.get(storeId);
+    if (!entry) {
+      return undefined;
+    }
+    if (entry.expiresAtMs <= Date.now()) {
+      browseCache.delete(storeId);
+      return undefined;
+    }
+    // Refresh LRU order
+    browseCache.delete(storeId);
+    browseCache.set(storeId, entry);
+    return entry;
+  }
+
+  function setBrowseCache(storeId: string, body: Buffer, contentType: string): void {
+    if (browseCacheTtlMs <= 0) {
+      return;
+    }
+    if (browseCache.has(storeId)) {
+      browseCache.delete(storeId);
+    } else if (browseCache.size >= browseCacheMaxEntries) {
+      const oldestKey = browseCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        browseCache.delete(oldestKey);
+      }
+    }
+    browseCache.set(storeId, {
+      body,
+      contentType,
+      expiresAtMs: Date.now() + browseCacheTtlMs,
+    });
+  }
 
   const redis = config.redisUrl
     ? new Redis(config.redisUrl, {
@@ -260,6 +310,8 @@ export async function createGatewayApp(
   });
 
   app.addHook('onClose', (_instance, done) => {
+    browseCache.clear();
+    browseInFlight.clear();
     upstreamQueue.clearAll();
     httpAgent.destroy();
     httpsAgent.destroy();
@@ -490,8 +542,22 @@ export async function createGatewayApp(
     if (!config.enableEval) {
       return reply.code(404).send({ error: 'not_found' });
     }
+    let storeIdToInvalidate: string | undefined;
+    try {
+      const parsed = JSON.parse(getRawBufferBody(request.body).toString('utf8')) as {
+        store_id?: unknown;
+      };
+      if (typeof parsed.store_id === 'string') {
+        storeIdToInvalidate = parsed.store_id;
+      }
+    } catch {
+      // Invalid JSON falls through to inventory for canonical 400.
+    }
     const base = pickInventory();
     await proxyRequest(request, reply, `${base}/internal/eval/setup`, {});
+    if (storeIdToInvalidate && reply.statusCode === 200) {
+      browseCache.delete(storeIdToInvalidate);
+    }
   });
 
   // Webhook -> exact raw bytes forwarded (wired to checkout in Phase 3)
@@ -504,12 +570,119 @@ export async function createGatewayApp(
     });
   });
 
-  // Public products route -> round-robin catalog replicas (never calls inventory)
+  // Public products route -> bounded <= 1s micro-cache + single-flight coalescing -> catalog replicas
   app.get('/api/stores/:storeId/products', async (request, reply) => {
     if (!pickCatalog) {
       return reply.code(503).send({ error: 'catalog_service_unavailable' });
     }
     const { storeId } = request.params as { storeId: string };
+
+    if (browseCacheTtlMs > 0) {
+      const cached = getBrowseCache(storeId);
+      if (cached) {
+        metrics.incCustomCounter(
+          'gateway_browse_cache_total',
+          'Gateway browse micro-cache and coalescing outcomes.',
+          { outcome: 'hit' },
+        );
+        return reply.type(cached.contentType).code(200).send(cached.body);
+      }
+
+      const inFlight = browseInFlight.get(storeId);
+      if (inFlight) {
+        metrics.incCustomCounter(
+          'gateway_browse_cache_total',
+          'Gateway browse micro-cache and coalescing outcomes.',
+          { outcome: 'coalesced' },
+        );
+        const shared = await inFlight;
+        if (shared.retryAfter) {
+          reply.header('retry-after', shared.retryAfter);
+        }
+        return reply.type(shared.contentType).code(shared.status).send(shared.body);
+      }
+
+      metrics.incCustomCounter(
+        'gateway_browse_cache_total',
+        'Gateway browse micro-cache and coalescing outcomes.',
+        { outcome: 'miss' },
+      );
+
+      const targetUrl = `${pickCatalog()}/internal/stores/${encodeURIComponent(storeId)}/products`;
+      const origin = new URL(targetUrl).origin;
+      const correlationId = request.correlationId;
+
+      const fetchPromise = (async (): Promise<BrowseFetchResult> => {
+        try {
+          await upstreamQueue.acquire(origin);
+        } catch (err) {
+          const code = err instanceof UpstreamQueueError ? err.code : 'OVERFLOW';
+          metrics.incCustomCounter(
+            'gateway_upstream_shed_429_total',
+            'Requests shed due to bounded upstream queue overflow or timeout.',
+            { cause: code.toLowerCase() },
+          );
+          logger.warn({ target_url: targetUrl, queue_error: code }, 'gateway_upstream_shed_429');
+          return {
+            status: 429,
+            contentType: 'application/json; charset=utf-8',
+            body: Buffer.from('{"error":"overloaded"}'),
+            retryAfter: '1',
+          };
+        }
+
+        try {
+          const upstream = await sendUpstream({
+            url: targetUrl,
+            method: 'GET',
+            headers: {
+              [CORRELATION_ID_HEADER]: correlationId,
+              [SERVICE_TOKEN_HEADER]: config.internalServiceToken,
+            },
+            timeoutMs,
+            httpAgent,
+            httpsAgent,
+          });
+          const respContentType =
+            upstream.headers['content-type'] ?? 'application/json; charset=utf-8';
+          if (upstream.status === 200) {
+            setBrowseCache(storeId, upstream.body, respContentType);
+          }
+          return {
+            status: upstream.status,
+            contentType: respContentType,
+            body: upstream.body,
+            retryAfter: upstream.headers['retry-after'],
+          };
+        } catch (err) {
+          logger.warn(
+            {
+              target_url: targetUrl,
+              err: err instanceof Error ? err.message : String(err),
+            },
+            'gateway_upstream_error',
+          );
+          return {
+            status: 503,
+            contentType: 'application/json; charset=utf-8',
+            body: Buffer.from('{"error":"upstream_unavailable"}'),
+            retryAfter: '1',
+          };
+        } finally {
+          upstreamQueue.release(origin);
+        }
+      })().finally(() => {
+        browseInFlight.delete(storeId);
+      });
+
+      browseInFlight.set(storeId, fetchPromise);
+      const result = await fetchPromise;
+      if (result.retryAfter) {
+        reply.header('retry-after', result.retryAfter);
+      }
+      return reply.type(result.contentType).code(result.status).send(result.body);
+    }
+
     const base = pickCatalog();
     await proxyRequest(
       request,

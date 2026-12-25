@@ -87,7 +87,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tools 
 pnpm typecheck
 pnpm lint
 pnpm build
-pnpm test              # unit tests (11 files, 35 tests)
+pnpm test              # unit tests (12 files, 40 tests)
 pnpm test:integration  # Testcontainers: Postgres 18, Redis 8, Redpanda (includes chaos tests)
 ```
 
@@ -171,6 +171,13 @@ Prints exact `Asia/Kolkata` and UTC timestamps and restores settings automatical
   - `hot-product.js` (stock `500`, users `1000`): `7273` reqs, `220.4 req/s`, reserve `p50=290.0 ms`, `p95=1900.6 ms`, `max=2630.9 ms`, `200=500` (`PASS (500 <= 500 stock)`), `409=6772`, `429=0`, unexpected errors `0 (0.00%)` — **latency threshold FAIL** (`blinkut_reserve_duration p(95) 1900.6 ms >= 300 ms`).
   - `full-checkout.js` (`100` orders, VUs `20`): `480` reqs, `17.6 req/s`, reserve `p95=399.5 ms`, checkout `p95=547.9 ms`, terminal `p95=6068.1 ms`, `200=479`, `CONFIRMED=89`, `CANCELLED=11`, `REFUNDED=0`, `STILL_PENDING=0`, unexpected errors `0 (0.00%)` — **latency threshold FAIL** (`blinkut_reserve_duration p(95) 399.5 ms >= 300 ms`).
   - Full raw UTF-8 outputs saved in [load/results/](load/results/) (`spike-live.txt` not yet run).
+- **Live AWS Sydney VM — Same-Region k6 (from a second Sydney EC2 instance, raw files committed unchanged in [load/results/](load/results/)):**
+  - `sydney-browse-500.txt`: `17644` reqs, `441.1 req/s`, `p50=20.8 ms`, `p95=277.9 ms`, `max=1878.2 ms`, `0` errors — **PASS**.
+  - `sydney-browse-1000.txt`: `21511` reqs, `537.8 req/s`, `p50=509.5 ms`, `p95=1013.6 ms`, `max=15584.8 ms`, `108` errors (`0.50%`), `429=0`, hit `400` maxVUs — **FAIL** (led to raw-JSON catalog cache + `<= 1s` coalescing gateway micro-cache; see [docs/DECISIONS.md](docs/DECISIONS.md)).
+  - `sydney-hot-500.txt`: `17321` reqs, `432.9 req/s`, reserve `p50=1.5 ms`, `p95=338.8 ms`, `200=500`, `409=16820`, `0` errors — **FAIL** (`>= 300 ms`).
+  - `sydney-hot-1000.txt`: `33345` reqs, `825.2 req/s`, reserve `p50=7.4 ms`, `p95=275.8 ms`, `200=500`, `409=32844`, `0` errors — **PASS** (`< 300 ms`, hit `600` maxVUs).
+- **Bonus — Restock suggestions (verified live on Sydney VM):** `10` confirmed sales produced `available=5`, `minutes_to_stockout=30`, `suggested_qty=5` via `GET /api/ops/restock-suggestions` and `/ops/`.
+- **Local browse optimization benchmark (1 gateway + 1 catalog, Redis 8, Postgres 18, `logLevel: silent`, 64 conc, 8s — NOT live VM):** `uniform_500_stores` improved from `1,337.9 req/s` (`p95=92.54 ms`, `21.05` Redis calls/req) to `2,355.6 req/s` (`p95=46.25 ms`, `1.00` call/req) with catalog-only raw JSON cache, and `6,384.8–6,947.0 req/s` (`p95=23.36–26.40 ms`) with the `1s` gateway micro-cache; `hot_1_store` improved from `1,806.2 req/s` (`p95=48.86 ms`) to `9,146.6–9,794.2 req/s` (`p95=9.62–11.13 ms`, `8` Redis `GET`s total).
 
 ## Known Limitations
 

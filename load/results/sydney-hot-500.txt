@@ -1,0 +1,21 @@
+=== Blinkut k6 Summary: hot-product ===
+BASE_URL:              https://blinkut-kunal.duckdns.org
+Total HTTP requests:   17321
+Throughput:            432.9 req/s
+Overall latency:       p50=1.5 ms  p95=338.7 ms  max=2413.9 ms
+Reserve latency:       p50=1.5 ms  p95=338.8 ms  max=2413.9 ms
+200 OK:                500
+409 Sold Out:          16820  (counted separately from errors)
+429 Shed Total:        0  (counted separately from errors)
+  - rate_limit (user): 0
+  - rate_limit (ip):   0
+  - waiting_room:      0
+  - overloaded:        0
+  - other:             0
+Unexpected errors:     0  (0.00%)
+Target store/product:  syd-hot-500/syd-prod
+Seeded stock / users:  500 / 1000
+Target RPS:            500 req/s (30s)
+Client oversell check: PASS (500 <= 500 stock)
+Next step: verify oversell_violations_total == 0 in PostgreSQL on the server.
+time="2026-12-25T12:29:28Z" level=error msg="thresholds on metrics 'blinkut_reserve_duration' have been crossed"

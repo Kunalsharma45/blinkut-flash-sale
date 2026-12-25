@@ -21,6 +21,13 @@ export const res429Overloaded = new Counter('blinkut_http_429_overloaded');
 export const res429Other = new Counter('blinkut_http_429_other');
 export const unexpectedErrors = new Counter('blinkut_unexpected_errors');
 export const unexpectedErrorRate = new Rate('blinkut_unexpected_error_rate');
+export const err503 = new Counter('blinkut_err_503');
+export const err502 = new Counter('blinkut_err_502');
+export const err504 = new Counter('blinkut_err_504');
+export const err500 = new Counter('blinkut_err_500');
+export const err404 = new Counter('blinkut_err_404');
+export const errNetworkOrTimeout = new Counter('blinkut_err_network_or_timeout');
+export const errOther = new Counter('blinkut_err_other');
 export const reserveDuration = new Trend('blinkut_reserve_duration', true);
 export const checkoutDuration = new Trend('blinkut_checkout_duration', true);
 export const browseDuration = new Trend('blinkut_browse_duration', true);
@@ -62,6 +69,21 @@ export function classifyResponse(res) {
   }
   unexpectedErrors.add(1);
   unexpectedErrorRate.add(true);
+  if (res.status === 503) {
+    err503.add(1);
+  } else if (res.status === 502) {
+    err502.add(1);
+  } else if (res.status === 504) {
+    err504.add(1);
+  } else if (res.status === 500) {
+    err500.add(1);
+  } else if (res.status === 404) {
+    err404.add(1);
+  } else if (res.status === 0) {
+    errNetworkOrTimeout.add(1);
+  } else {
+    errOther.add(1);
+  }
   return 'error';
 }
 
@@ -121,6 +143,13 @@ export function buildSummaryText(testName, data, extraLines = []) {
   const other429 = metricCount(data, 'blinkut_http_429_other');
   const unexp = metricCount(data, 'blinkut_unexpected_errors');
   const unexpRatePct = (metricRate(data, 'blinkut_unexpected_error_rate') * 100).toFixed(2);
+  const e503 = metricCount(data, 'blinkut_err_503');
+  const e502 = metricCount(data, 'blinkut_err_502');
+  const e504 = metricCount(data, 'blinkut_err_504');
+  const e500 = metricCount(data, 'blinkut_err_500');
+  const e404 = metricCount(data, 'blinkut_err_404');
+  const eNet = metricCount(data, 'blinkut_err_network_or_timeout');
+  const eOther = metricCount(data, 'blinkut_err_other');
 
   const lines = [
     `=== Blinkut k6 Summary: ${testName} ===`,
@@ -153,6 +182,7 @@ export function buildSummaryText(testName, data, extraLines = []) {
     `  - overloaded:        ${overloaded}`,
     `  - other:             ${other429}`,
     `Unexpected errors:     ${unexp}  (${unexpRatePct}%)`,
+    `  - 503: ${e503}, 502: ${e502}, 504: ${e504}, 500: ${e500}, 404: ${e404}, net/timeout(0): ${eNet}, other: ${eOther}`,
     ...extraLines,
     `Next step: verify oversell_violations_total == 0 in PostgreSQL on the server.`,
     '',

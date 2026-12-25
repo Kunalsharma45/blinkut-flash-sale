@@ -1,0 +1,19 @@
+time="2026-12-25T12:30:47Z" level=warning msg="Insufficient VUs, reached 400 active VUs and cannot initialize more" executor=ramping-arrival-rate scenario=browse
+=== Blinkut k6 Summary: browse ===
+BASE_URL:              https://blinkut-kunal.duckdns.org
+Total HTTP requests:   21511
+Throughput:            537.8 req/s
+Overall latency:       p50=509.5 ms  p95=1013.6 ms  max=15584.8 ms
+Browse latency:        p50=509.5 ms  p95=1013.6 ms  max=15584.8 ms
+200 OK:                21403
+409 Sold Out:          0  (counted separately from errors)
+429 Shed Total:        0  (counted separately from errors)
+  - rate_limit (user): 0
+  - rate_limit (ip):   0
+  - waiting_room:      0
+  - overloaded:        0
+  - other:             0
+Unexpected errors:     108  (0.50%)
+Target RPS:            1000 req/s (30s) across 500 stores
+Next step: verify oversell_violations_total == 0 in PostgreSQL on the server.
+time="2026-12-25T12:31:22Z" level=error msg="thresholds on metrics 'blinkut_browse_duration' have been crossed"

@@ -5,7 +5,8 @@ export const REDIS_KEYS = {
     `blinkut:v1:soldout:${storeId}:${productId}`,
   catalogProduct: (storeId: string, productId: string): string =>
     `blinkut:v1:catalog:${storeId}:${productId}`,
-  catalogStore: (storeId: string): string => `blinkut:v1:catalog_store:${storeId}`,
+  catalogStore: (storeId: string): string => `blinkut:v1:catalog_store_json:${storeId}`,
+  catalogStoreVersion: (storeId: string): string => `blinkut:v1:catalog_store_ver:${storeId}`,
   rateLimitUser: (userId: string): string => `blinkut:v1:rl:user:${userId}`,
   rateLimitIp: (ip: string): string => `blinkut:v1:rl:ip:${ip}`,
   waitingRoom: (storeId: string, productId: string): string =>
@@ -75,6 +76,28 @@ end
 
 redis.call('HSET', KEYS[1], 'payload', ARGV[1], 'version', tostring(incomingVer))
 redis.call('PEXPIRE', KEYS[1], ttlMs)
+return 1
+`;
+
+/**
+ * Race-free store JSON cache setter.
+ * KEYS[1] = catalog store JSON key
+ * KEYS[2] = monotonic per-store invalidation version key
+ * ARGV[1] = version string observed before querying Postgres ('0' if absent)
+ * ARGV[2] = pre-serialized JSON response body
+ * ARGV[3] = TTL in milliseconds
+ *
+ * Returns 1 if written, 0 if a stock event bumped the store version mid-query.
+ */
+export const CATALOG_STORE_CACHE_SET_LUA = `
+local cur = redis.call('GET', KEYS[2])
+if not cur then
+  cur = '0'
+end
+if cur ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', tonumber(ARGV[3]))
 return 1
 `;
 

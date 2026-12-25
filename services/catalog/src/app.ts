@@ -3,6 +3,7 @@ import { Redis } from 'ioredis';
 import { z } from 'zod';
 import {
   CATALOG_CACHE_WRITE_LUA,
+  CATALOG_STORE_CACHE_SET_LUA,
   IdempotentConsumer,
   REDIS_KEYS,
   ServiceMetrics,
@@ -27,11 +28,6 @@ import {
   type ProductReadRow,
 } from './readModel.js';
 import { computeRestockSuggestions, type SalesVelocityRow } from './restock.js';
-
-interface CachedStorePayload {
-  fetched_at_ms: number;
-  products: ProductPublicDto[];
-}
 
 export interface CatalogAppHandle {
   app: FastifyInstance;
@@ -94,6 +90,7 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
         String(dto.version),
         String(jitteredTtlMs()),
       );
+      pipe.incr(REDIS_KEYS.catalogStoreVersion(storeId));
       pipe.del(REDIS_KEYS.catalogStore(storeId));
       await pipe.exec();
     } catch (err) {
@@ -120,35 +117,49 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
     return res.rows.map(toProductPublicDto);
   }
 
-  const inFlightStoreFetches = new Map<string, Promise<ProductPublicDto[]>>();
+  const inFlightStoreFetches = new Map<string, Promise<string>>();
 
-  async function refreshStoreCache(storeId: string): Promise<ProductPublicDto[]> {
+  async function refreshStoreCacheJson(storeId: string): Promise<string> {
     const existing = inFlightStoreFetches.get(storeId);
     if (existing) {
       return existing;
     }
 
     const promise = (async () => {
-      const products = await queryStoreProductsFromDb(storeId);
-      const cacheValue: CachedStorePayload = {
-        fetched_at_ms: Date.now(),
-        products,
-      };
+      let verBefore: string | null = null;
       try {
-        await redis.set(
-          REDIS_KEYS.catalogStore(storeId),
-          JSON.stringify(cacheValue),
-          'PX',
-          jitteredTtlMs(),
-        );
+        verBefore = (await redis.get(REDIS_KEYS.catalogStoreVersion(storeId))) ?? '0';
       } catch (err) {
         metrics.recordCacheError();
         logger.warn(
           { store_id: storeId, err: err instanceof Error ? err.message : String(err) },
-          'catalog_store_cache_set_failed',
+          'catalog_store_ver_read_failed',
         );
       }
-      return products;
+
+      const products = await queryStoreProductsFromDb(storeId);
+      const rawJson = JSON.stringify({ store_id: storeId, products });
+
+      if (verBefore !== null) {
+        try {
+          await redis.eval(
+            CATALOG_STORE_CACHE_SET_LUA,
+            2,
+            REDIS_KEYS.catalogStore(storeId),
+            REDIS_KEYS.catalogStoreVersion(storeId),
+            verBefore,
+            rawJson,
+            String(jitteredTtlMs()),
+          );
+        } catch (err) {
+          metrics.recordCacheError();
+          logger.warn(
+            { store_id: storeId, err: err instanceof Error ? err.message : String(err) },
+            'catalog_store_cache_set_failed',
+          );
+        }
+      }
+      return rawJson;
     })().finally(() => {
       inFlightStoreFetches.delete(storeId);
     });
@@ -157,57 +168,18 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
     return promise;
   }
 
-  async function overlayNewerProductHashes(
-    storeId: string,
-    products: ProductPublicDto[],
-  ): Promise<ProductPublicDto[]> {
-    if (products.length === 0) {
-      return products;
-    }
-    try {
-      const pipe = redis.pipeline();
-      for (const p of products) {
-        pipe.hget(REDIS_KEYS.catalogProduct(storeId, p.product_id), 'payload');
-      }
-      const replies = await pipe.exec();
-      if (!replies) {
-        return products;
-      }
-      return products.map((p, idx) => {
-        const entry = replies[idx];
-        if (!entry || entry[0] || typeof entry[1] !== 'string') {
-          return p;
-        }
-        try {
-          const cached = JSON.parse(entry[1]) as ProductPublicDto;
-          return cached.version > p.version ? cached : p;
-        } catch {
-          return p;
-        }
-      });
-    } catch {
-      metrics.recordCacheError();
-      return products;
-    }
-  }
-
-  async function getStoreProducts(storeId: string): Promise<ProductPublicDto[]> {
+  /**
+   * Single Redis GET returning the pre-serialized JSON response on cache hits
+   * (zero HGET pipeline, zero JSON.parse, zero JSON.stringify per request).
+   * Staleness is prevented on writes via INCR catalogStoreVersion + DEL catalogStore
+   * paired with CATALOG_STORE_CACHE_SET_LUA on misses.
+   */
+  async function getStoreProductsJson(storeId: string): Promise<string> {
     try {
       const raw = await redis.get(REDIS_KEYS.catalogStore(storeId));
-      if (raw) {
-        const parsed = JSON.parse(raw) as CachedStorePayload;
-        const ageMs = Date.now() - parsed.fetched_at_ms;
+      if (raw !== null) {
         metrics.recordCacheHit();
-        if (ageMs > config.staleWhileRevalidateMs) {
-          // Stale-while-revalidate: serve stale now and refresh asynchronously.
-          void refreshStoreCache(storeId).catch((err: unknown) => {
-            logger.warn(
-              { store_id: storeId, err: err instanceof Error ? err.message : String(err) },
-              'catalog_swr_refresh_failed',
-            );
-          });
-        }
-        return overlayNewerProductHashes(storeId, parsed.products);
+        return raw;
       }
     } catch (err) {
       metrics.recordCacheError();
@@ -215,11 +187,12 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
         { store_id: storeId, err: err instanceof Error ? err.message : String(err) },
         'catalog_store_cache_read_failed_falling_back_to_db',
       );
-      return queryStoreProductsFromDb(storeId);
+      const products = await queryStoreProductsFromDb(storeId);
+      return JSON.stringify({ store_id: storeId, products });
     }
 
     metrics.recordCacheMiss();
-    return refreshStoreCache(storeId);
+    return refreshStoreCacheJson(storeId);
   }
 
   async function writeProductCacheBatch(updates: readonly AppliedCatalogUpdate[]): Promise<void> {
@@ -241,6 +214,7 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
         stores.add(u.storeId);
       }
       for (const storeId of stores) {
+        pipe.incr(REDIS_KEYS.catalogStoreVersion(storeId));
         pipe.del(REDIS_KEYS.catalogStore(storeId));
       }
       await pipe.exec();
@@ -412,11 +386,8 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
       if (!params.success) {
         return reply.code(400).send({ error: 'invalid_request' });
       }
-      const products = await getStoreProducts(params.data.storeId);
-      return reply.code(200).send({
-        store_id: params.data.storeId,
-        products,
-      });
+      const productsJson = await getStoreProductsJson(params.data.storeId);
+      return reply.type('application/json; charset=utf-8').code(200).send(productsJson);
     },
   );
 

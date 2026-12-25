@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
 import { CORRELATION_ID_HEADER, SERVICE_TOKEN_HEADER, signAccessToken } from '@blinkut/shared';
 import { createGatewayApp } from '../../src/app.js';
+import { loadGatewayConfig } from '../../src/config.js';
 
 const JWT_SECRET = 'gateway-unit-jwt-secret-at-least-32-chars';
 const SERVICE_TOKEN = 'gateway-unit-service-token-at-least-32ch';
@@ -178,5 +179,100 @@ describe('minimal gateway', () => {
       await gateway.close();
       await slowInv.close();
     }
+  });
+
+  it('caches GET /api/stores/:storeId/products for <= 1s, coalesces concurrent misses, respects TTL expiry, and invalidates on eval/setup', async () => {
+    let catalogCalls = 0;
+    let available = 10;
+    const mockCatalog = Fastify({ logger: false });
+    mockCatalog.get('/internal/stores/:storeId/products', async (req, reply) => {
+      catalogCalls += 1;
+      await new Promise((r) => setTimeout(r, 40));
+      const { storeId } = req.params as { storeId: string };
+      return reply.code(200).send({
+        store_id: storeId,
+        products: [
+          {
+            product_id: 'p1',
+            name: 'Milk',
+            price_cents: 100,
+            available,
+            sold_out: available === 0,
+            version: catalogCalls,
+            updated_at: new Date().toISOString(),
+          },
+        ],
+      });
+    });
+    const mockInv = Fastify({ logger: false });
+    mockInv.post('/internal/eval/setup', (_req, reply) =>
+      reply.code(200).send({ users: [{ id: 'u1', token: 't1' }] }),
+    );
+    const catalogUrl = await mockCatalog.listen({ port: 0, host: '127.0.0.1' });
+    const invUrl = await mockInv.listen({ port: 0, host: '127.0.0.1' });
+
+    const gateway = await createGatewayApp({
+      jwtSecret: JWT_SECRET,
+      internalServiceToken: SERVICE_TOKEN,
+      enableEval: true,
+      inventoryUrls: [invUrl],
+      catalogUrls: [catalogUrl],
+      browseCacheTtlMs: 250,
+      browseCacheMaxEntries: 100,
+      logLevel: 'silent',
+    });
+
+    try {
+      // 10 concurrent misses for store-a coalesce into ONE upstream call
+      const burst = await Promise.all(
+        Array.from({ length: 10 }, () =>
+          gateway.inject({ method: 'GET', url: '/api/stores/store-a/products' }),
+        ),
+      );
+      expect(burst.every((r) => r.statusCode === 200)).toBe(true);
+      expect(catalogCalls).toBe(1);
+
+      // Immediate follow-up hits local micro-cache (still 1 upstream call)
+      available = 7;
+      const hit = await gateway.inject({ method: 'GET', url: '/api/stores/store-a/products' });
+      expect(hit.statusCode).toBe(200);
+      expect(hit.json<{ products: Array<{ available: number }> }>().products[0]!.available).toBe(10);
+      expect(catalogCalls).toBe(1);
+
+      // eval/setup invalidates that store immediately on this gateway
+      const setup = await gateway.inject({
+        method: 'POST',
+        url: '/api/eval/setup',
+        payload: { store_id: 'store-a', product_id: 'p1', stock: 7, users: 1 },
+      });
+      expect(setup.statusCode).toBe(200);
+      const postSetup = await gateway.inject({ method: 'GET', url: '/api/stores/store-a/products' });
+      expect(postSetup.statusCode).toBe(200);
+      expect(postSetup.json<{ products: Array<{ available: number }> }>().products[0]!.available).toBe(7);
+      expect(catalogCalls).toBe(2);
+
+      // Wait past 250ms TTL -> refreshes automatically with latest stock
+      available = 3;
+      await new Promise((r) => setTimeout(r, 280));
+      const refreshed = await gateway.inject({ method: 'GET', url: '/api/stores/store-a/products' });
+      expect(refreshed.statusCode).toBe(200);
+      expect(refreshed.json<{ products: Array<{ available: number }> }>().products[0]!.available).toBe(3);
+      expect(catalogCalls).toBe(3);
+    } finally {
+      await gateway.close();
+      await mockCatalog.close();
+      await mockInv.close();
+    }
+  });
+
+  it('rejects GATEWAY_BROWSE_CACHE_TTL_MS > 1000 so cache never exceeds 1 second', () => {
+    expect(() =>
+      loadGatewayConfig({
+        JWT_SECRET,
+        INTERNAL_SERVICE_TOKEN: SERVICE_TOKEN,
+        INVENTORY_URLS: 'http://127.0.0.1:3001',
+        GATEWAY_BROWSE_CACHE_TTL_MS: '1001',
+      }),
+    ).toThrow();
   });
 });

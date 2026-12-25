@@ -296,7 +296,15 @@ async function main() {
       throw new Error(`Ops Copilot report missing key: ${key}`);
     }
   }
-  console.log('[ok] Ops Copilot Basic Auth and live read-only report verified.');
+  await assertHttp('http://127.0.0.1:3008/api/ops/restock-suggestions', 401);
+  const restockRes = await assertHttp('http://127.0.0.1:3008/api/ops/restock-suggestions?windowMinutes=60&targetMinutes=60', 200, {
+    headers: { authorization: copilotAuth },
+  });
+  const restockBody = await restockRes.json();
+  if (!Array.isArray(restockBody.suggestions)) {
+    throw new Error(`Restock suggestions missing array field: ${JSON.stringify(restockBody)}`);
+  }
+  console.log('[ok] Ops Copilot Basic Auth, live report, and restock suggestions endpoint verified.');
 
   // 8. Wait 15s and confirm every container stayed healthy with zero restarts.
   await sleep(15_000);

@@ -1,0 +1,155 @@
+
+         /\      Grafana   /‾‾/  
+    /\  /  \     |\  __   /  /   
+   /  \/    \    | |/ /  /   ‾‾\ 
+  /          \   |   (  |  (‾)  |
+ / __________ \  |_|\_\  \_____/ 
+
+
+     execution: local
+        script: load/browse.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 400 max VUs, 1m10s max duration (incl. graceful stop):
+              * browse: Up to 300.00 iterations/s for 40s over 3 stages (maxVUs: 100-400, gracefulStop: 30s)
+
+
+running (0m01.0s), 076/100 VUs, 5 complete and 0 interrupted iterations
+browse   [   2% ] 076/100 VUs  01.0s/40s  106.88 iters/s
+
+running (0m02.0s), 049/100 VUs, 163 complete and 0 interrupted iterations
+browse   [   5% ] 049/100 VUs  02.0s/40s  154.92 iters/s
+
+running (0m03.0s), 056/100 VUs, 335 complete and 0 interrupted iterations
+browse   [   7% ] 056/100 VUs  03.0s/40s  202.94 iters/s
+
+running (0m04.0s), 071/100 VUs, 546 complete and 0 interrupted iterations
+browse   [  10% ] 071/100 VUs  04.0s/40s  250.76 iters/s
+
+running (0m05.0s), 082/100 VUs, 810 complete and 0 interrupted iterations
+browse   [  12% ] 082/100 VUs  05.0s/40s  298.80 iters/s
+
+running (0m06.0s), 091/101 VUs, 1100 complete and 0 interrupted iterations
+browse   [  15% ] 091/101 VUs  06.0s/40s  300.00 iters/s
+
+running (0m07.0s), 087/101 VUs, 1404 complete and 0 interrupted iterations
+browse   [  17% ] 087/101 VUs  07.0s/40s  300.00 iters/s
+
+running (0m08.0s), 086/102 VUs, 1705 complete and 0 interrupted iterations
+browse   [  20% ] 086/102 VUs  08.0s/40s  300.00 iters/s
+
+running (0m09.0s), 085/102 VUs, 2005 complete and 0 interrupted iterations
+browse   [  22% ] 085/102 VUs  09.0s/40s  300.00 iters/s
+
+running (0m10.0s), 095/104 VUs, 2293 complete and 0 interrupted iterations
+browse   [  25% ] 095/104 VUs  10.0s/40s  300.00 iters/s
+
+running (0m11.0s), 096/104 VUs, 2592 complete and 0 interrupted iterations
+browse   [  27% ] 096/104 VUs  11.0s/40s  300.00 iters/s
+
+running (0m12.0s), 086/106 VUs, 2900 complete and 0 interrupted iterations
+browse   [  30% ] 086/106 VUs  12.0s/40s  300.00 iters/s
+
+running (0m13.0s), 091/106 VUs, 3195 complete and 0 interrupted iterations
+browse   [  32% ] 091/106 VUs  13.0s/40s  300.00 iters/s
+
+running (0m14.0s), 086/106 VUs, 3500 complete and 0 interrupted iterations
+browse   [  35% ] 086/106 VUs  14.0s/40s  300.00 iters/s
+
+running (0m15.0s), 086/106 VUs, 3800 complete and 0 interrupted iterations
+browse   [  37% ] 086/106 VUs  15.0s/40s  300.00 iters/s
+
+running (0m16.0s), 091/106 VUs, 4095 complete and 0 interrupted iterations
+browse   [  40% ] 091/106 VUs  16.0s/40s  300.00 iters/s
+
+running (0m17.0s), 088/106 VUs, 4398 complete and 0 interrupted iterations
+browse   [  42% ] 088/106 VUs  17.0s/40s  300.00 iters/s
+
+running (0m18.0s), 087/106 VUs, 4699 complete and 0 interrupted iterations
+browse   [  45% ] 087/106 VUs  18.0s/40s  300.00 iters/s
+
+running (0m19.0s), 085/106 VUs, 5002 complete and 0 interrupted iterations
+browse   [  47% ] 085/106 VUs  19.0s/40s  300.00 iters/s
+
+running (0m20.0s), 095/106 VUs, 5291 complete and 0 interrupted iterations
+browse   [  50% ] 095/106 VUs  20.0s/40s  300.00 iters/s
+
+running (0m21.0s), 085/106 VUs, 5601 complete and 0 interrupted iterations
+browse   [  52% ] 085/106 VUs  21.0s/40s  300.00 iters/s
+
+running (0m22.0s), 086/106 VUs, 5900 complete and 0 interrupted iterations
+browse   [  55% ] 086/106 VUs  22.0s/40s  300.00 iters/s
+
+running (0m23.0s), 087/106 VUs, 6198 complete and 0 interrupted iterations
+browse   [  57% ] 087/106 VUs  23.0s/40s  300.00 iters/s
+
+running (0m24.0s), 095/106 VUs, 6491 complete and 0 interrupted iterations
+browse   [  60% ] 095/106 VUs  24.0s/40s  300.00 iters/s
+
+running (0m25.0s), 084/106 VUs, 6802 complete and 0 interrupted iterations
+browse   [  62% ] 084/106 VUs  25.0s/40s  300.00 iters/s
+
+running (0m26.0s), 094/106 VUs, 7092 complete and 0 interrupted iterations
+browse   [  65% ] 094/106 VUs  26.0s/40s  300.00 iters/s
+
+running (0m27.0s), 085/108 VUs, 7399 complete and 0 interrupted iterations
+browse   [  67% ] 085/108 VUs  27.0s/40s  300.00 iters/s
+
+running (0m28.0s), 092/108 VUs, 7692 complete and 0 interrupted iterations
+browse   [  70% ] 092/108 VUs  28.0s/40s  300.00 iters/s
+
+running (0m29.0s), 086/108 VUs, 7998 complete and 0 interrupted iterations
+browse   [  72% ] 086/108 VUs  29.0s/40s  300.00 iters/s
+
+running (0m30.0s), 091/108 VUs, 8293 complete and 0 interrupted iterations
+browse   [  75% ] 091/108 VUs  30.0s/40s  300.00 iters/s
+
+running (0m31.0s), 087/108 VUs, 8597 complete and 0 interrupted iterations
+browse   [  77% ] 087/108 VUs  31.0s/40s  300.00 iters/s
+
+running (0m32.0s), 091/108 VUs, 8893 complete and 0 interrupted iterations
+browse   [  80% ] 091/108 VUs  32.0s/40s  300.00 iters/s
+
+running (0m33.0s), 089/108 VUs, 9195 complete and 0 interrupted iterations
+browse   [  82% ] 089/108 VUs  33.0s/40s  300.00 iters/s
+
+running (0m34.0s), 086/108 VUs, 9498 complete and 0 interrupted iterations
+browse   [  85% ] 086/108 VUs  34.0s/40s  300.00 iters/s
+
+running (0m35.0s), 087/108 VUs, 9797 complete and 0 interrupted iterations
+browse   [  87% ] 087/108 VUs  35.0s/40s  300.00 iters/s
+
+running (0m36.0s), 076/108 VUs, 10080 complete and 0 interrupted iterations
+browse   [  90% ] 076/108 VUs  36.0s/40s  241.37 iters/s
+
+running (0m37.0s), 059/108 VUs, 10308 complete and 0 interrupted iterations
+browse   [  92% ] 059/108 VUs  37.0s/40s  181.49 iters/s
+
+running (0m38.0s), 036/108 VUs, 10482 complete and 0 interrupted iterations
+browse   [  95% ] 036/108 VUs  38.0s/40s  121.74 iters/s
+
+running (0m39.0s), 023/108 VUs, 10587 complete and 0 interrupted iterations
+browse   [  97% ] 023/108 VUs  39.0s/40s  061.48 iters/s
+
+running (0m40.0s), 002/108 VUs, 10639 complete and 0 interrupted iterations
+browse   [ 100% ] 002/108 VUs  40.0s/40s  005.48 iters/s
+=== Blinkut k6 Summary: browse ===
+BASE_URL:              https://blinkut-kunal.duckdns.org
+Total HTTP requests:   10641
+Throughput:            265.3 req/s
+Overall latency:       p50=287.3 ms  p95=361.9 ms  max=996.7 ms
+Browse latency:        p50=287.3 ms  p95=361.9 ms  max=996.7 ms
+200 OK:                10641
+409 Sold Out:          0  (counted separately from errors)
+429 Shed Total:        0  (counted separately from errors)
+  - rate_limit (user): 0
+  - rate_limit (ip):   0
+  - waiting_room:      0
+  - overloaded:        0
+  - other:             0
+Unexpected errors:     0  (0.00%)
+Target RPS:            300 req/s (30s) across 500 stores
+Next step: verify oversell_violations_total == 0 in PostgreSQL on the server.
+
+running (0m40.1s), 000/108 VUs, 10641 complete and 0 interrupted iterations
+browse ✓ [ 100% ] 000/108 VUs  40s  005.48 iters/s

@@ -1104,7 +1104,13 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
       if (activeAuditPromise) {
         await activeAuditPromise;
       }
-      await redis.quit();
+      if (redis.status === 'ready') {
+        await redis.quit().catch(() => {
+          redis.disconnect();
+        });
+      } else {
+        redis.disconnect();
+      }
       await pool.end();
     },
   };

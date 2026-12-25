@@ -778,4 +778,181 @@ describe('Phase 4 Catalog Read Model, Cache, DLQ & Replay (Tests 7-10)', () => {
       await dlqPool.end();
     }
   });
+
+  it('restock suggestions aggregate stock.confirmed velocity and survive offset-0 replay without double counting', async () => {
+    const storeId = 'restock-store';
+    const prodId = 'restock-prod';
+    const key = buildPartitionKey(storeId, prodId);
+    const now = new Date().toISOString();
+    const seededId = randomUUID();
+    const conf1Id = randomUUID();
+    const conf2Id = randomUUID();
+    const order1 = randomUUID();
+    const order2 = randomUUID();
+    const res1 = randomUUID();
+    const res2 = randomUUID();
+
+    const producer = new Producer<string, string, string, string>({
+      clientId: 'catalog-restock-producer',
+      bootstrapBrokers: [broker],
+      serializers: stringSerializers,
+      autocreateTopics: false,
+      acks: -1,
+    });
+
+    try {
+      const msgs = [
+        createEventEnvelope({
+          event_id: seededId,
+          type: 'stock.seeded',
+          correlation_id: `corr-${seededId}`,
+          causation_id: null,
+          key,
+          aggregate_version: 1,
+          occurred_at: now,
+          data: {
+            store_id: storeId,
+            product_id: prodId,
+            name: 'Restock Milk',
+            price_cents: 4500,
+            available: 10,
+            held: 0,
+            sold: 0,
+            total: 10,
+            version: 1,
+            epoch: 1,
+          },
+        }),
+        createEventEnvelope({
+          event_id: conf1Id,
+          type: 'stock.confirmed',
+          correlation_id: `corr-${conf1Id}`,
+          causation_id: null,
+          key,
+          aggregate_version: 2,
+          occurred_at: now,
+          data: {
+            store_id: storeId,
+            product_id: prodId,
+            available: 7,
+            held: 0,
+            sold: 3,
+            total: 10,
+            version: 2,
+            epoch: 1,
+            reservation_id: res1,
+            order_id: order1,
+            qty: 3,
+          },
+        }),
+        createEventEnvelope({
+          event_id: conf2Id,
+          type: 'stock.confirmed',
+          correlation_id: `corr-${conf2Id}`,
+          causation_id: null,
+          key,
+          aggregate_version: 3,
+          occurred_at: now,
+          data: {
+            store_id: storeId,
+            product_id: prodId,
+            available: 5,
+            held: 0,
+            sold: 5,
+            total: 10,
+            version: 3,
+            epoch: 1,
+            reservation_id: res2,
+            order_id: order2,
+            qty: 2,
+          },
+        }),
+      ];
+
+      await producer.send({
+        messages: msgs.map((m) => ({
+          topic: TOPICS.INVENTORY_EVENTS,
+          key,
+          value: JSON.stringify(m),
+        })),
+      });
+
+      const unauth = await fetch(`${catalogUrl}/internal/ops/restock-suggestions`);
+      expect(unauth.status).toBe(401);
+
+      const expectedRow = await waitFor(async () => {
+        const res = await fetch(
+          `${catalogUrl}/internal/ops/restock-suggestions?windowMinutes=60&targetMinutes=120`,
+          { headers: { [SERVICE_TOKEN_HEADER]: SERVICE_TOKEN } },
+        );
+        if (res.status !== 200) {
+          return false;
+        }
+        const body = (await res.json()) as {
+          suggestions: Array<{
+            store_id: string;
+            product_id: string;
+            name: string;
+            available: number;
+            sold_in_window: number;
+            minutes_to_stockout: number;
+            suggested_qty: number;
+            urgency: string;
+          }>;
+        };
+        return body.suggestions.find((s) => s.store_id === storeId && s.product_id === prodId) ?? false;
+      }, 15_000);
+
+      expect(expectedRow).toMatchObject({
+        store_id: storeId,
+        product_id: prodId,
+        name: 'Restock Milk',
+        available: 5,
+        sold_in_window: 5,
+        minutes_to_stockout: 60,
+        suggested_qty: 5,
+        urgency: 'warning',
+      });
+
+      // Replay must truncate stock_sales_events and rebuild exact sold_in_window=5.
+      await catalog.pauseConsumer();
+      try {
+        await replayCatalogFromOffsetZero({
+          pool: catalog.pool,
+          redis,
+          brokers: [broker],
+          logger: createLogger({ service: 'catalog-restock-replay', level: 'silent' }),
+        });
+      } finally {
+        await catalog.resumeConsumer();
+      }
+
+      const afterRes = await fetch(
+        `${catalogUrl}/internal/ops/restock-suggestions?windowMinutes=60&targetMinutes=120`,
+        { headers: { [SERVICE_TOKEN_HEADER]: SERVICE_TOKEN } },
+      );
+      expect(afterRes.status).toBe(200);
+      const afterBody = (await afterRes.json()) as {
+        suggestions: Array<{
+          store_id: string;
+          product_id: string;
+          sold_in_window: number;
+          suggested_qty: number;
+          available: number;
+        }>;
+      };
+      const afterRow = afterBody.suggestions.find(
+        (s) => s.store_id === storeId && s.product_id === prodId,
+      );
+      expect(afterRow).toMatchObject({
+        store_id: storeId,
+        product_id: prodId,
+        available: 5,
+        sold_in_window: 5,
+        suggested_qty: 5,
+      });
+    } finally {
+      await producer.close(true);
+    }
+  }, 60_000);
 });

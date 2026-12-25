@@ -279,6 +279,81 @@ describe('Phase 5 Ops Copilot, MCP Server & Metrics Hygiene', () => {
     }
   });
 
+  it('serves GET /api/ops/restock-suggestions behind Basic Auth and renders table on /ops/', async () => {
+    const mockSuggestions = {
+      window_minutes: 60,
+      target_cover_minutes: 60,
+      generated_at: '2026-12-25T12:00:00.000Z',
+      suggestions: [
+        {
+          store_id: 'store-001',
+          product_id: 'prod-01',
+          name: 'Hot Milk',
+          available: 12,
+          sold_in_window: 120,
+          sales_per_minute: 2,
+          minutes_to_stockout: 6,
+          suggested_qty: 108,
+          urgency: 'critical',
+          version: 20,
+          updated_at: '2026-12-25T11:59:00.000Z',
+        },
+      ],
+    };
+
+    let seenCatalogAuth = '';
+    const app = await createOpsCopilotApp({
+      port: 0,
+      host: '127.0.0.1',
+      logLevel: 'silent',
+      prometheusUrl: 'http://prom:9090',
+      lokiUrl: 'http://loki:3100',
+      inventoryUrl: 'http://inv:3001',
+      catalogUrl: 'http://cat:3007',
+      internalServiceToken: 'test-token-at-least-16-chars',
+      kafkaBrokers: ['localhost:19092'],
+      defaultTimezone: 'Asia/Kolkata',
+      authUser: 'admin',
+      authPassword: 'unit-test-password-123',
+      fetchImpl: (input, init) => {
+        const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (u.includes('/internal/ops/restock-suggestions')) {
+          const headers = new Headers(init?.headers);
+          seenCatalogAuth = headers.get('x-service-token') ?? '';
+          return Promise.resolve(
+            new Response(JSON.stringify(mockSuggestions), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+          );
+        }
+        return Promise.resolve(new Response('not found', { status: 404 }));
+      },
+      listDlqImpl: () => Promise.resolve([]),
+    });
+    const url = await app.listen({ port: 0, host: '127.0.0.1' });
+
+    try {
+      const unauth = await fetch(`${url}/api/ops/restock-suggestions`);
+      expect(unauth.status).toBe(401);
+
+      const authHeader = `Basic ${Buffer.from('admin:unit-test-password-123').toString('base64')}`;
+      const res = await fetch(`${url}/api/ops/restock-suggestions?windowMinutes=60&targetMinutes=60`, {
+        headers: { authorization: authHeader },
+      });
+      expect(res.status).toBe(200);
+      expect(seenCatalogAuth).toBe('test-token-at-least-16-chars');
+      const body = (await res.json()) as { suggestions: Array<{ product_id: string; suggested_qty: number }> };
+      expect(body.suggestions[0]).toMatchObject({ product_id: 'prod-01', suggested_qty: 108 });
+
+      const html = await (await fetch(`${url}/`, { headers: { authorization: authHeader } })).text();
+      expect(html).toContain('Restock Suggestions');
+      expect(html).toContain('api/ops/restock-suggestions');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('never emits user_id or order_id labels in Prometheus RED metrics', () => {
     const metrics = new ServiceMetrics('checkout', 'checkout-1');
     metrics.recordHttp('/internal/orders/:id', 'GET', 200, 0.042);

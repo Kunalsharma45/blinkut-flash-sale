@@ -1,0 +1,137 @@
+
+         /\      Grafana   /‾‾/  
+    /\  /  \     |\  __   /  /   
+   /  \/    \    | |/ /  /   ‾‾\ 
+  /          \   |   (  |  (‾)  |
+ / __________ \  |_|\_\  \_____/ 
+
+
+     execution: local
+        script: load/hot-product.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 600 max VUs, 1m0s max duration (incl. graceful stop):
+              * hot_product_hammer: Up to 300.00 iterations/s for 30s over 3 stages (maxVUs: 150-600, gracefulStop: 30s)
+
+
+Run                  [ 100% ] setup()
+hot_product_hammer   [   0% ]
+
+Run                  [ 100% ] setup()
+hot_product_hammer   [   0% ]
+
+running (0m03.0s), 020/150 VUs, 0 complete and 0 interrupted iterations
+hot_product_hammer   [   1% ] 020/150 VUs  00.3s/30s  086.43 iters/s
+
+running (0m04.0s), 118/150 VUs, 11 complete and 0 interrupted iterations
+hot_product_hammer   [   4% ] 118/150 VUs  01.3s/30s  131.45 iters/s
+
+running (0m05.0s), 177/177 VUs, 79 complete and 0 interrupted iterations
+hot_product_hammer   [   8% ] 177/177 VUs  02.3s/30s  176.47 iters/s
+
+running (0m06.0s), 242/243 VUs, 145 complete and 0 interrupted iterations
+hot_product_hammer   [  11% ] 242/243 VUs  03.3s/30s  221.68 iters/s
+
+running (0m07.0s), 313/313 VUs, 242 complete and 0 interrupted iterations
+hot_product_hammer   [  14% ] 313/313 VUs  04.3s/30s  266.65 iters/s
+
+running (0m08.0s), 387/389 VUs, 371 complete and 0 interrupted iterations
+hot_product_hammer   [  18% ] 387/389 VUs  05.3s/30s  300.00 iters/s
+
+running (0m09.0s), 501/501 VUs, 443 complete and 0 interrupted iterations
+hot_product_hammer   [  21% ] 501/501 VUs  06.3s/30s  300.00 iters/s
+
+running (0m10.0s), 238/540 VUs, 962 complete and 0 interrupted iterations
+hot_product_hammer   [  24% ] 238/540 VUs  07.3s/30s  300.00 iters/s
+
+running (0m11.0s), 087/540 VUs, 1412 complete and 0 interrupted iterations
+hot_product_hammer   [  28% ] 087/540 VUs  08.3s/30s  300.00 iters/s
+
+running (0m12.0s), 090/540 VUs, 1709 complete and 0 interrupted iterations
+hot_product_hammer   [  31% ] 090/540 VUs  09.3s/30s  300.00 iters/s
+
+running (0m13.0s), 116/540 VUs, 1983 complete and 0 interrupted iterations
+hot_product_hammer   [  34% ] 116/540 VUs  10.3s/30s  300.00 iters/s
+
+running (0m14.0s), 096/540 VUs, 2303 complete and 0 interrupted iterations
+hot_product_hammer   [  38% ] 096/540 VUs  11.3s/30s  300.00 iters/s
+
+running (0m15.0s), 085/540 VUs, 2614 complete and 0 interrupted iterations
+hot_product_hammer   [  41% ] 085/540 VUs  12.3s/30s  300.00 iters/s
+
+running (0m16.0s), 094/540 VUs, 2905 complete and 0 interrupted iterations
+hot_product_hammer   [  44% ] 094/540 VUs  13.3s/30s  300.00 iters/s
+
+running (0m17.0s), 088/540 VUs, 3211 complete and 0 interrupted iterations
+hot_product_hammer   [  48% ] 088/540 VUs  14.3s/30s  300.00 iters/s
+
+running (0m18.0s), 088/540 VUs, 3511 complete and 0 interrupted iterations
+hot_product_hammer   [  51% ] 088/540 VUs  15.3s/30s  300.00 iters/s
+
+running (0m19.0s), 086/540 VUs, 3813 complete and 0 interrupted iterations
+hot_product_hammer   [  54% ] 086/540 VUs  16.3s/30s  300.00 iters/s
+
+running (0m20.0s), 087/540 VUs, 4112 complete and 0 interrupted iterations
+hot_product_hammer   [  58% ] 087/540 VUs  17.3s/30s  300.00 iters/s
+
+running (0m21.0s), 089/540 VUs, 4410 complete and 0 interrupted iterations
+hot_product_hammer   [  61% ] 089/540 VUs  18.3s/30s  300.00 iters/s
+
+running (0m22.0s), 121/540 VUs, 4678 complete and 0 interrupted iterations
+hot_product_hammer   [  64% ] 121/540 VUs  19.3s/30s  300.00 iters/s
+
+running (0m23.0s), 089/540 VUs, 5010 complete and 0 interrupted iterations
+hot_product_hammer   [  68% ] 089/540 VUs  20.3s/30s  300.00 iters/s
+
+running (0m24.0s), 085/540 VUs, 5314 complete and 0 interrupted iterations
+hot_product_hammer   [  71% ] 085/540 VUs  21.3s/30s  300.00 iters/s
+
+running (0m25.0s), 097/540 VUs, 5602 complete and 0 interrupted iterations
+hot_product_hammer   [  74% ] 097/540 VUs  22.3s/30s  300.00 iters/s
+
+running (0m26.0s), 085/540 VUs, 5914 complete and 0 interrupted iterations
+hot_product_hammer   [  78% ] 085/540 VUs  23.3s/30s  300.00 iters/s
+
+running (0m27.0s), 095/540 VUs, 6204 complete and 0 interrupted iterations
+hot_product_hammer   [  81% ] 095/540 VUs  24.3s/30s  300.00 iters/s
+
+running (0m28.0s), 084/540 VUs, 6513 complete and 0 interrupted iterations
+hot_product_hammer   [  84% ] 084/540 VUs  25.3s/30s  284.60 iters/s
+
+running (0m29.0s), 080/540 VUs, 6772 complete and 0 interrupted iterations
+hot_product_hammer   [  88% ] 080/540 VUs  26.3s/30s  224.50 iters/s
+
+running (0m30.0s), 050/540 VUs, 6996 complete and 0 interrupted iterations
+hot_product_hammer   [  91% ] 050/540 VUs  27.3s/30s  164.68 iters/s
+
+running (0m31.0s), 034/540 VUs, 7147 complete and 0 interrupted iterations
+hot_product_hammer   [  94% ] 034/540 VUs  28.3s/30s  104.50 iters/s
+
+running (0m32.0s), 018/540 VUs, 7237 complete and 0 interrupted iterations
+hot_product_hammer   [  98% ] 018/540 VUs  29.3s/30s  045.16 iters/s
+
+running (0m33.0s), 001/540 VUs, 7271 complete and 0 interrupted iterations
+hot_product_hammer ↓ [ 100% ] 007/540 VUs  30s  010.58 iters/s
+=== Blinkut k6 Summary: hot-product ===
+BASE_URL:              https://blinkut-kunal.duckdns.org
+Total HTTP requests:   7273
+Throughput:            220.4 req/s
+Overall latency:       p50=290.0 ms  p95=1900.5 ms  max=2630.9 ms
+Reserve latency:       p50=290.0 ms  p95=1900.6 ms  max=2630.9 ms
+200 OK:                500
+409 Sold Out:          6772  (counted separately from errors)
+429 Shed Total:        0  (counted separately from errors)
+  - rate_limit (user): 0
+  - rate_limit (ip):   0
+  - waiting_room:      0
+  - overloaded:        0
+  - other:             0
+Unexpected errors:     0  (0.00%)
+Target store/product:  k6-hot-store/k6-hot-prod
+Seeded stock / users:  500 / 1000
+Target RPS:            300 req/s (20s)
+Client oversell check: PASS (500 <= 500 stock)
+Next step: verify oversell_violations_total == 0 in PostgreSQL on the server.
+
+running (0m33.0s), 000/540 VUs, 7272 complete and 0 interrupted iterations
+hot_product_hammer ✓ [ 100% ] 000/540 VUs  30s  010.58 iters/s

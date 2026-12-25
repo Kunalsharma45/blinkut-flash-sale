@@ -1,0 +1,120 @@
+
+         /\      Grafana   /‾‾/  
+    /\  /  \     |\  __   /  /   
+   /  \/    \    | |/ /  /   ‾‾\ 
+  /          \   |   (  |  (‾)  |
+ / __________ \  |_|\_\  \_____/ 
+
+
+     execution: local
+        script: load/full-checkout.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 20 max VUs, 3m30s max duration (incl. graceful stop):
+              * full_checkout: 100 iterations shared among 20 VUs (maxDuration: 3m0s, gracefulStop: 30s)
+
+
+Run             [ 100% ] setup()
+full_checkout   [   0% ]
+
+running (0m02.0s), 20/20 VUs, 0 complete and 0 interrupted iterations
+full_checkout   [   0% ] 20 VUs  0m00.1s/3m0s  000/100 shared iters
+
+running (0m03.0s), 20/20 VUs, 0 complete and 0 interrupted iterations
+full_checkout   [   0% ] 20 VUs  0m01.1s/3m0s  000/100 shared iters
+
+running (0m04.0s), 20/20 VUs, 0 complete and 0 interrupted iterations
+full_checkout   [   0% ] 20 VUs  0m02.1s/3m0s  000/100 shared iters
+
+running (0m05.0s), 20/20 VUs, 0 complete and 0 interrupted iterations
+full_checkout   [   0% ] 20 VUs  0m03.1s/3m0s  000/100 shared iters
+
+running (0m06.0s), 20/20 VUs, 1 complete and 0 interrupted iterations
+full_checkout   [   1% ] 20 VUs  0m04.1s/3m0s  001/100 shared iters
+
+running (0m07.0s), 20/20 VUs, 9 complete and 0 interrupted iterations
+full_checkout   [   9% ] 20 VUs  0m05.1s/3m0s  009/100 shared iters
+
+running (0m08.0s), 20/20 VUs, 15 complete and 0 interrupted iterations
+full_checkout   [  15% ] 20 VUs  0m06.1s/3m0s  015/100 shared iters
+
+running (0m09.0s), 20/20 VUs, 20 complete and 0 interrupted iterations
+full_checkout   [  20% ] 20 VUs  0m07.1s/3m0s  020/100 shared iters
+
+running (0m10.0s), 20/20 VUs, 25 complete and 0 interrupted iterations
+full_checkout   [  25% ] 20 VUs  0m08.1s/3m0s  025/100 shared iters
+
+running (0m11.0s), 20/20 VUs, 29 complete and 0 interrupted iterations
+full_checkout   [  29% ] 20 VUs  0m09.1s/3m0s  029/100 shared iters
+
+running (0m12.0s), 20/20 VUs, 33 complete and 0 interrupted iterations
+full_checkout   [  33% ] 20 VUs  0m10.1s/3m0s  033/100 shared iters
+
+running (0m13.0s), 20/20 VUs, 39 complete and 0 interrupted iterations
+full_checkout   [  39% ] 20 VUs  0m11.1s/3m0s  039/100 shared iters
+
+running (0m14.0s), 20/20 VUs, 44 complete and 0 interrupted iterations
+full_checkout   [  44% ] 20 VUs  0m12.1s/3m0s  044/100 shared iters
+
+running (0m15.0s), 20/20 VUs, 48 complete and 0 interrupted iterations
+full_checkout   [  48% ] 20 VUs  0m13.1s/3m0s  048/100 shared iters
+
+running (0m16.0s), 20/20 VUs, 54 complete and 0 interrupted iterations
+full_checkout   [  54% ] 20 VUs  0m14.1s/3m0s  054/100 shared iters
+
+running (0m17.0s), 20/20 VUs, 57 complete and 0 interrupted iterations
+full_checkout   [  57% ] 20 VUs  0m15.1s/3m0s  057/100 shared iters
+
+running (0m18.0s), 20/20 VUs, 63 complete and 0 interrupted iterations
+full_checkout   [  63% ] 20 VUs  0m16.1s/3m0s  063/100 shared iters
+
+running (0m19.0s), 20/20 VUs, 67 complete and 0 interrupted iterations
+full_checkout   [  67% ] 20 VUs  0m17.1s/3m0s  067/100 shared iters
+
+running (0m20.0s), 20/20 VUs, 70 complete and 0 interrupted iterations
+full_checkout   [  70% ] 20 VUs  0m18.1s/3m0s  070/100 shared iters
+
+running (0m21.0s), 20/20 VUs, 78 complete and 0 interrupted iterations
+full_checkout   [  78% ] 20 VUs  0m19.1s/3m0s  078/100 shared iters
+
+running (0m22.0s), 17/20 VUs, 83 complete and 0 interrupted iterations
+full_checkout   [  83% ] 20 VUs  0m20.1s/3m0s  083/100 shared iters
+
+running (0m23.0s), 13/20 VUs, 87 complete and 0 interrupted iterations
+full_checkout   [  87% ] 20 VUs  0m21.1s/3m0s  087/100 shared iters
+
+running (0m24.0s), 08/20 VUs, 92 complete and 0 interrupted iterations
+full_checkout   [  92% ] 20 VUs  0m22.1s/3m0s  092/100 shared iters
+
+running (0m25.0s), 06/20 VUs, 94 complete and 0 interrupted iterations
+full_checkout   [  94% ] 20 VUs  0m23.1s/3m0s  094/100 shared iters
+
+running (0m26.0s), 04/20 VUs, 96 complete and 0 interrupted iterations
+full_checkout   [  96% ] 20 VUs  0m24.1s/3m0s  096/100 shared iters
+
+running (0m27.0s), 01/20 VUs, 99 complete and 0 interrupted iterations
+full_checkout   [  99% ] 20 VUs  0m25.1s/3m0s  099/100 shared iters
+=== Blinkut k6 Summary: full-checkout ===
+BASE_URL:              https://blinkut-kunal.duckdns.org
+Total HTTP requests:   480
+Throughput:            17.6 req/s
+Overall latency:       p50=291.0 ms  p95=429.9 ms  max=1011.3 ms
+Reserve latency:       p50=295.4 ms  p95=399.5 ms  max=429.4 ms
+Checkout latency:      p50=300.3 ms  p95=547.9 ms  max=602.1 ms
+200 OK:                479
+409 Sold Out:          0  (counted separately from errors)
+429 Shed Total:        0  (counted separately from errors)
+  - rate_limit (user): 0
+  - rate_limit (ip):   0
+  - waiting_room:      0
+  - overloaded:        0
+  - other:             0
+Unexpected errors:     0  (0.00%)
+Target store/product:  k6-chk-store/k6-chk-prod
+Seeded stock / orders: 100 / 100 (VUs=20)
+Order outcomes:        CONFIRMED=89  CANCELLED=11  REFUNDED=0  STILL_PENDING=0
+Time to terminal p95:  6068.1 ms
+Next step: verify oversell_violations_total == 0 in PostgreSQL on the server.
+
+running (0m27.3s), 00/20 VUs, 100 complete and 0 interrupted iterations
+full_checkout ✓ [ 100% ] 20 VUs  0m25.3s/3m0s  100/100 shared iters

@@ -165,7 +165,12 @@ Prints exact `Asia/Kolkata` and UTC timestamps and restores settings automatical
   - 50,000 stock events (60% across 20 hot keys): `2,499 eps`, `p50=0.02s`, `p95=0.035s`, `max=0.111s` (run `51563545946`).
   - 2,000 checkouts → `CONFIRMED`: `12,710ms` (`157 ops/s`), `retries_503=0` on `ubuntu-latest` (`51563545946`); `64–83s` (`24–31 ops/s`) locally on Docker Desktop (see [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)).
   - Ops Copilot live CI drills (`51581869674`): `no-incident` (`none`, `high`), `payment-outage` (`payment_outage`, `high`, `http_5xx=0`, `payment_failed=3`, `webhook_dropped=3`, `cancelled_timeout=3`, `orders_stuck_pending=3`), `slow-inventory` (`slow_inventory`, `high`, `http_5xx=3`).
-- **Live AWS Sydney VM (`m7i-flex.large`, 2 vCPU, 8 GB RAM):** No k6 load tests have been run by the agent. Save raw outputs in [load/results/](load/results/).
+- **Live AWS Sydney VM (`m7i-flex.large`, 2 vCPU, 8 GB RAM — load run from India, ~`287–290 ms` RTT, **10%** mock payment failure rate during these runs; live server now uses **2%**):**
+  - `smoke.js`: `8` reqs, `1.1 req/s`, overall `p50=295.3 ms`, `p95=474.7 ms`, `max=539.2 ms`, reserve `297.2 ms`, checkout `341.3 ms`, browse `286.9 ms`, `200=7`, `409=0`, `429=0`, unexpected errors `0 (0.00%)` — **latency threshold PASS** (`< 2000 ms`).
+  - `browse.js`: `10641` reqs, `265.3 req/s`, browse `p50=287.3 ms`, `p95=361.9 ms`, `max=996.7 ms`, `200=10641`, `409=0`, `429=0`, unexpected errors `0 (0.00%)` — **latency threshold FAIL** (`blinkut_browse_duration p(95) 361.9 ms >= 300 ms`).
+  - `hot-product.js` (stock `500`, users `1000`): `7273` reqs, `220.4 req/s`, reserve `p50=290.0 ms`, `p95=1900.6 ms`, `max=2630.9 ms`, `200=500` (`PASS (500 <= 500 stock)`), `409=6772`, `429=0`, unexpected errors `0 (0.00%)` — **latency threshold FAIL** (`blinkut_reserve_duration p(95) 1900.6 ms >= 300 ms`).
+  - `full-checkout.js` (`100` orders, VUs `20`): `480` reqs, `17.6 req/s`, reserve `p95=399.5 ms`, checkout `p95=547.9 ms`, terminal `p95=6068.1 ms`, `200=479`, `CONFIRMED=89`, `CANCELLED=11`, `REFUNDED=0`, `STILL_PENDING=0`, unexpected errors `0 (0.00%)` — **latency threshold FAIL** (`blinkut_reserve_duration p(95) 399.5 ms >= 300 ms`).
+  - Full raw UTF-8 outputs saved in [load/results/](load/results/) (`spike-live.txt` not yet run).
 
 ## Known Limitations
 

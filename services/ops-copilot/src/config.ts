@@ -8,6 +8,7 @@ const OpsCopilotEnvSchema = z.object({
   PROMETHEUS_URL: z.string().min(1).default('http://prometheus:9090'),
   LOKI_URL: z.string().min(1).default('http://loki:3100'),
   INVENTORY_URL: z.string().min(1).default('http://inventory-1:3001'),
+  CATALOG_URL: z.string().min(1).default('http://catalog-1:3007'),
   INTERNAL_SERVICE_TOKEN: nonEmptySecret(16),
   KAFKA_BROKERS: z.string().min(1).default('redpanda:9092'),
   OPS_COPILOT_TIMEZONE: z.string().min(1).default('Asia/Kolkata'),
@@ -25,6 +26,7 @@ export interface OpsCopilotConfig {
   prometheusUrl: string;
   lokiUrl: string;
   inventoryUrl: string;
+  catalogUrl?: string;
   internalServiceToken: string;
   kafkaBrokers: string[];
   defaultTimezone: string;
@@ -48,6 +50,7 @@ export function loadOpsCopilotConfig(
     prometheusUrl: env.PROMETHEUS_URL.replace(/\/+$/, ''),
     lokiUrl: env.LOKI_URL.replace(/\/+$/, ''),
     inventoryUrl: env.INVENTORY_URL.replace(/\/+$/, ''),
+    catalogUrl: env.CATALOG_URL.replace(/\/+$/, ''),
     internalServiceToken: env.INTERNAL_SERVICE_TOKEN,
     kafkaBrokers: env.KAFKA_BROKERS.split(',')
       .map((s) => s.trim())

@@ -55,7 +55,7 @@ export async function replayCatalogFromOffsetZero(
   const ttlJitter = options.cacheTtlJitterMs ?? 10_000;
 
   await withTransaction(options.pool, async (client) => {
-    await client.query('TRUNCATE TABLE processed_events, products_read_model');
+    await client.query('TRUNCATE TABLE processed_events, products_read_model, stock_sales_events');
   });
 
   try {

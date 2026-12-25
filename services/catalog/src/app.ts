@@ -26,6 +26,7 @@ import {
   type ProductPublicDto,
   type ProductReadRow,
 } from './readModel.js';
+import { computeRestockSuggestions, type SalesVelocityRow } from './restock.js';
 
 interface CachedStorePayload {
   fetched_at_ms: number;
@@ -449,6 +450,47 @@ export async function createCatalogApp(config: CatalogConfig): Promise<CatalogAp
 
   app.get('/internal/stats', { preHandler: serviceAuth }, (_request, reply) =>
     reply.code(200).send(metrics.snapshot()),
+  );
+
+  const RestockQuerySchema = z.object({
+    windowMinutes: z.coerce.number().int().min(1).max(1_440).default(60),
+    targetMinutes: z.coerce.number().int().min(1).max(1_440).default(60),
+    limit: z.coerce.number().int().min(1).max(500).default(100),
+  });
+
+  app.get(
+    '/internal/ops/restock-suggestions',
+    { preHandler: serviceAuth },
+    async (request, reply) => {
+      const parsed = RestockQuerySchema.safeParse(request.query ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: 'invalid_query', details: parsed.error.issues });
+      }
+      const { windowMinutes, targetMinutes, limit } = parsed.data;
+      const res = await pool.query<SalesVelocityRow>(
+        `SELECT p.store_id,
+                p.product_id,
+                p.name,
+                p.available,
+                COALESCE(SUM(s.qty), 0)::int AS sold_in_window,
+                p.version,
+                p.updated_at
+         FROM stock_sales_events s
+         JOIN products_read_model p
+           ON p.store_id = s.store_id AND p.product_id = s.product_id
+         WHERE s.occurred_at >= now() - ($1::text || ' minutes')::interval
+         GROUP BY p.store_id, p.product_id, p.name, p.available, p.version, p.updated_at
+         HAVING COALESCE(SUM(s.qty), 0) > 0`,
+        [String(windowMinutes)],
+      );
+      return reply.code(200).send(
+        computeRestockSuggestions(res.rows, {
+          windowMinutes,
+          targetCoverMinutes: targetMinutes,
+          limit,
+        }),
+      );
+    },
   );
 
   await app.ready();

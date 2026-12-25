@@ -255,3 +255,16 @@ These approved overrides take precedence over anything that conflicts in `docs/S
 ### Reboot Persistence
 - All 17 long-running services in `docker-compose.yml` use `restart: unless-stopped`; both one-shot services (`redpanda-init`, `migrate`) use `restart: "no"`. Enforced in CI by `scripts/ci-stack-smoke.mjs` via `docker inspect HostConfig.RestartPolicy.Name`.
 
+---
+
+## Bonus: Restock Suggestions Decisions
+
+### Event-Derived Sales Ledger in `catalog_db`
+- Sales velocity and restock recommendations (`GET /api/ops/restock-suggestions`) are computed inside `catalog` from a new `stock_sales_events` table (`003_sales_velocity.sql`) populated strictly from `stock.confirmed` events on `inventory.events` — never by reading `inventory_db` or `checkout_db`.
+- Every `stock.confirmed` event is written with `ON CONFLICT (event_id) DO NOTHING` in the same DB transaction as `products_read_model`, even when `applyStockEventsBatchTx` coalesces multiple version updates for the same `(store_id, product_id)`.
+- Offset-0 replay (`services/catalog/src/replay.ts`) truncates `stock_sales_events` alongside `processed_events` and `products_read_model`, keeping sales counts exact without double-counting.
+- Public access is exposed only through `ops-copilot` (`GET /api/ops/restock-suggestions` and the table under `/ops/`), behind Basic Auth. Existing public contract routes in `gateway` remain unchanged.
+
+### Inventory Shutdown Guard (`redis.quit()`)
+- While running `catalog.test.ts`, Test 7 caught `redis.quit()` throwing `Stream isn't writeable and enableOfflineQueue options is false` when `inventory` closed before `ioredis` finished connecting, skipping `pool.end()`. `services/inventory/src/app.ts` now calls `redis.quit()` only when `redis.status === 'ready'` and falls back to `redis.disconnect()`.
+

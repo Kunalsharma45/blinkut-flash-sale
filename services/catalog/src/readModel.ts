@@ -119,6 +119,18 @@ export async function applyStockEventTx(
     ],
   );
 
+  if (envelope.type === 'stock.confirmed') {
+    const qty = envelope.data['qty'];
+    if (typeof qty === 'number' && Number.isInteger(qty) && qty > 0) {
+      await client.query(
+        `INSERT INTO stock_sales_events (event_id, store_id, product_id, qty, occurred_at)
+         VALUES ($1, $2, $3, $4, $5::timestamptz)
+         ON CONFLICT (event_id) DO NOTHING`,
+        [envelope.event_id, storeId, productId, qty, envelope.occurred_at],
+      );
+    }
+  }
+
   const row = res.rows[0];
   if (!row) {
     return null;
@@ -230,6 +242,53 @@ export async function applyStockEventsBatchTx(
   const vals = [...coalesced.values()];
   if (vals.length === 0) {
     return [];
+  }
+
+  const salesEvents: Array<{
+    eventId: string;
+    storeId: string;
+    productId: string;
+    qty: number;
+    occurredAt: string;
+  }> = [];
+  for (const envelope of envelopes) {
+    if (envelope.type !== 'stock.confirmed') {
+      continue;
+    }
+    const storeId = envelope.data['store_id'];
+    const productId = envelope.data['product_id'];
+    const qty = envelope.data['qty'];
+    if (
+      typeof storeId === 'string' &&
+      typeof productId === 'string' &&
+      typeof qty === 'number' &&
+      Number.isInteger(qty) &&
+      qty > 0
+    ) {
+      salesEvents.push({
+        eventId: envelope.event_id,
+        storeId,
+        productId,
+        qty,
+        occurredAt: envelope.occurred_at,
+      });
+    }
+  }
+  if (salesEvents.length > 0) {
+    await client.query(
+      `INSERT INTO stock_sales_events (event_id, store_id, product_id, qty, occurred_at)
+       SELECT s.event_id, s.store_id, s.product_id, s.qty, s.occurred_at::timestamptz
+       FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::int[], $5::text[])
+         AS s(event_id, store_id, product_id, qty, occurred_at)
+       ON CONFLICT (event_id) DO NOTHING`,
+      [
+        salesEvents.map((s) => s.eventId),
+        salesEvents.map((s) => s.storeId),
+        salesEvents.map((s) => s.productId),
+        salesEvents.map((s) => s.qty),
+        salesEvents.map((s) => s.occurredAt),
+      ],
+    );
   }
 
   const res = await client.query<ProductReadRow>(

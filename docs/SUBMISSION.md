@@ -30,3 +30,11 @@
 ## Bonus Features (Verified Live)
 
 - **Restock suggestions** (`GET /api/ops/restock-suggestions` and `/ops/` table, Basic Auth protected, derived strictly from `stock.confirmed` events in `catalog_db`): verified live on `https://blinkut-kunal.duckdns.org` with `10` confirmed sales producing `available=5`, `minutes_to_stockout=30`, `suggested_qty=5`.
+
+## Key Documents & Live Contract Check (2026-12-26)
+
+- [README.md](../README.md) — setup, `.env.example`, placeholder test logins, feature status, and AI usage log
+- [ARCHITECTURE.md](../ARCHITECTURE.md) — Mermaid diagrams, all 5 DB schemas, Redis keyspace, Redpanda topics, consistency model, and trade-offs
+- [docs/WALKTHROUGH.md](WALKTHROUGH.md) — plain-English system walkthrough
+- [load/results/README.md](../load/results/README.md) — India → Sydney and Sydney → Sydney k6 results (raw files unchanged)
+- **Live contract & signed webhook check (`2026-12-26`):** `GET /health/ready` (`200`), `GET /docs` (`200`), `GET /openapi.yaml` (`200`), `GET /metrics` / `/internal/audit` / `/admin/config` (`404`), `GET /ops/` unauth (`401`), `GET /grafana/api/health` (`200`), `POST /api/eval/setup` (`200`), `GET /api/stores/:id/products` (`200`, exact schema), `POST /api/cart/reserve` (no auth `401`, valid `200`, insufficient `409`), `POST /api/checkout` (no `Idempotency-Key` `400`, valid `200`, replay `200` same ID, diff body `422`), `POST /api/payments/webhook` (bad sig `401`, stale ts `401`, valid signed `200`, duplicate `200`), `GET /api/orders/:id` (`CONFIRMED`, wrong user `403`).

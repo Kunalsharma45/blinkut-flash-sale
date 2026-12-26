@@ -108,9 +108,15 @@ No real passwords or secrets are committed to this repository.
 | Public Browse & Docs | `/api/stores/:storeId/products`, `/docs`, `/health/ready` | None | — | — |
 | Reserve / Checkout / Orders | `/api/cart/reserve`, `/api/checkout`, `/api/orders/:id` | Bearer JWT | Call `POST /api/eval/setup` (`ENABLE_EVAL=true`) | Returned in `users[].token` |
 | Payment Webhook | `/api/payments/webhook` | HMAC-SHA256 `X-Signature` | `t=<unix>,v1=<hex>` | `PAYMENT_WEBHOOK_SECRET` (env) |
-| Grafana (read-only judge login) | `/grafana/` | Form login (`Viewer` role) | `<JUDGE_GRAFANA_USER>` (e.g., `judge`) | `<JUDGE_GRAFANA_PASSWORD>` (shared separately) |
+| Grafana (read-only judge login) | `https://blinkut-kunal.duckdns.org/grafana/` | Form login (`Viewer` role) | `judge` | `<the new password>` (shared separately; never commit real passwords) |
 | Grafana (admin) | `/grafana/` | Form login (`Admin` role) | `GRAFANA_ADMIN_USER` (default `admin`) | `GRAFANA_ADMIN_PASSWORD` (`.env`) |
 | Ops Copilot & Restock Table | `/ops/`, `/ops/api/ops/restock-suggestions` | HTTP Basic Auth | `OPS_COPILOT_USER` (default `admin`) | `OPS_COPILOT_PASSWORD` (`.env`) |
+
+```text
+Grafana (read-only): https://blinkut-kunal.duckdns.org/grafana/
+Username: judge
+Password: <the new password>
+```
 
 ## Feature Status & Honest Limits
 

@@ -118,8 +118,8 @@ API test users: `POST /api/eval/setup` returns a token for each user in `users[]
 | Zero-oversell inventory + lock ordering + epoch isolation | Done & tested | `oversell_violations_total = 0` across Tests 1–2, 500-burst, chaos, and live runs |
 | Checkout saga, idempotency, timeout void/refund | Done & tested | `pending_webhooks` retries survive restarts (`max_attempts=10`, `~26 s` window) |
 | Transactional outbox, DLQ CLI, offset-0 replay | Done & tested | 16 event JSON Schemas + `envelope.schema.json`; `inventory.events` unlimited retention |
-| CQRS catalog read model + raw JSON cache + `≤ 1 s` gateway coalescing | Done (deploy pending for `5780441`) | Local desktop benchmark measured; live Sydney VM re-test after deploy still needed |
-| Spike protection (sold-out `409`, token buckets, FIFO waiting room) | Done & tested | `500`-concurrent burst gets zero `429`s; fails open on Redis errors |
+| CQRS catalog read model + raw JSON cache + `≤ 1 s` gateway coalescing | Done & live-verified (`5780441`) | `browse` at `1,000 req/s` improved `537.8 → 879.4 req/s`, `p95 1013.6 → 264.8 ms`, `108 → 0` errors (`PASS`); `2,000 req/s` capped at `960.2 req/s` (`p95=1487.2 ms`, `0` errors); **`3,000 req/s` not tested** |
+| Spike protection (sold-out `409`, token buckets, FIFO waiting room) | Done & live-verified | `500`-concurrent local burst gets `0` `429`s; post-fix `sydney-hot-1000-after` saw `759` waiting-room `429`s & `p95=1329.4 ms` (`rerun`: `0` `429`s, `p95=518.0 ms`, worse than pre-fix `275.8 ms`); fails open on Redis errors |
 | Observability (Prometheus, Loki, Alloy, Grafana) | Done & live | Retention sized for 30 GB disk (`3d/512MB` Prom, `72h` Loki, `10m × 3` Docker logs) |
 | Ops Copilot (6 read-only MCP tools + `/ops/` chat UI) | Done & live-verified | Deterministic without LLM key; verified live on `payment-outage` drill |
 | Bonus: Restock suggestions (`GET /api/ops/restock-suggestions`) | Done & live-verified | `10` confirmed sales → `available=5`, `minutes_to_stockout=30`, `suggested_qty=5` |
@@ -183,11 +183,18 @@ Expected: `"oversell_violations_total": 0` and `"violations": []`.
   - `browse.js`: `10641` reqs, `265.3 req/s`, browse `p50=287.3 ms`, `p95=361.9 ms`, `max=996.7 ms`, `0` errors — **FAIL** (`>= 300 ms`).
   - `hot-product.js` (stock `500`, users `1000`): `7273` reqs, `220.4 req/s`, reserve `p50=290.0 ms`, `p95=1900.6 ms`, `max=2630.9 ms`, `200=500`, `409=6772`, `0` errors — **FAIL** (`>= 300 ms`).
   - `full-checkout.js` (`100` orders, VUs `20`): `480` reqs, `17.6 req/s`, reserve `p95=399.5 ms`, checkout `p95=547.9 ms`, terminal `p95=6068.1 ms`, `CONFIRMED=89`, `CANCELLED=11`, `0` errors — **FAIL** (`>= 300 ms`).
-- **Live AWS Sydney VM — Same-region k6 (second Sydney EC2 instance, raw files committed unchanged in [load/results/](load/results/)):**
-  - `sydney-browse-500.txt`: `17644` reqs, `441.1 req/s`, `p50=20.8 ms`, `p95=277.9 ms`, `max=1878.2 ms`, `0` errors — **PASS**.
-  - `sydney-browse-1000.txt`: `21511` reqs, `537.8 req/s`, `p50=509.5 ms`, `p95=1013.6 ms`, `max=15584.8 ms`, `108` errors (`0.50%`), `429=0`, hit `400` maxVUs — **FAIL** (led to raw-JSON catalog cache + `≤ 1 s` coalescing gateway micro-cache in `5780441`).
-  - `sydney-hot-500.txt`: `17321` reqs, `432.9 req/s`, reserve `p50=1.5 ms`, `p95=338.8 ms`, `200=500`, `409=16820`, `0` errors — **FAIL** (`>= 300 ms`).
-  - `sydney-hot-1000.txt`: `33345` reqs, `825.2 req/s`, reserve `p50=7.4 ms`, `p95=275.8 ms`, `200=500`, `409=32844`, `0` errors — **PASS** (`< 300 ms`, hit `600` maxVUs).
+- **Live AWS Sydney VM — Same-region k6 (second Sydney EC2 instance, all 8 raw files committed unchanged in [load/results/](load/results/)):**
+  - *Before browse fix (`5780441`):*
+    - `sydney-browse-500.txt`: `17644` reqs, `441.1 req/s`, `p50=20.8 ms`, `p95=277.9 ms`, `max=1878.2 ms`, `0` errors — **PASS**.
+    - `sydney-browse-1000.txt`: `21511` reqs, `537.8 req/s`, `p50=509.5 ms`, `p95=1013.6 ms`, `max=15584.8 ms`, `108` errors (`0.50%`), `429=0`, hit `400` maxVUs — **FAIL**.
+    - `sydney-hot-500.txt`: `17321` reqs, `432.9 req/s`, reserve `p50=1.5 ms`, `p95=338.8 ms`, `200=500`, `409=16820`, `0` errors — **FAIL** (`>= 300 ms`).
+    - `sydney-hot-1000.txt`: `33345` reqs, `825.2 req/s`, reserve `p50=7.4 ms`, `p95=275.8 ms`, `200=500`, `409=32844`, `0` errors — **PASS** (`< 300 ms`, hit `600` maxVUs).
+  - *After browse fix (`5780441` deployed live):*
+    - `sydney-browse-1000-after.txt`: `35178` reqs, `879.4 req/s`, `p50=16.0 ms`, `p95=264.8 ms`, `max=1211.8 ms`, `0` errors (`0.00%`), `429=0` — **PASS** (`< 300 ms`).
+    - `sydney-browse-2000.txt`: `38409` reqs, `960.2 req/s`, `p50=883.9 ms`, `p95=1487.2 ms`, `max=2407.7 ms`, `0` errors (`0.00%`), `429=0`, hit `1000` maxVUs — **FAIL** (`>= 300 ms`).
+    - `sydney-hot-1000-after.txt`: `32885` reqs, `818.4 req/s`, reserve `p50=6.4 ms`, **`p95=1329.4 ms`**, `max=4758.4 ms`, `200=500`, `409=31625`, `429=759` (`waiting_room: 759`), `0` errors, hit `1000` maxVUs — **FAIL** (`>= 300 ms`, worse than pre-fix `275.8 ms`).
+    - `sydney-hot-1000-rerun.txt`: `33239` reqs, `821.4 req/s`, reserve `p50=6.2 ms`, **`p95=518.0 ms`**, `max=3210.1 ms`, `200=500`, `409=32738`, `429=0`, `0` errors, hit `600` maxVUs — **FAIL** (`>= 300 ms`, still worse than pre-fix `275.8 ms`).
+  - **Oversell audit & untested target:** Server oversell audit after the `1,000/s` runs was **`0`**. **`3,000 req/s` was not tested.**
 - **Local browse optimization benchmark (1 gateway + 1 catalog, Redis 8, Postgres 18, `logLevel: silent`, 64 conc, 8 s — NOT live VM):** `uniform_500_stores` improved from `1,337.9 req/s` (`p95=92.54 ms`, `21.05` Redis calls/req) to `2,355.6 req/s` (`p95=46.25 ms`, `1.00` call/req) with catalog-only raw JSON cache, and `6,384.8–6,947.0 req/s` (`p95=23.36–26.40 ms`) with the `1 s` gateway micro-cache; `hot_1_store` improved from `1,806.2 req/s` (`p95=48.86 ms`) to `9,146.6–9,794.2 req/s` (`p95=9.62–11.13 ms`, `8` Redis `GET`s total).
 - **Full raw outputs & table:** [load/results/README.md](load/results/README.md).
 

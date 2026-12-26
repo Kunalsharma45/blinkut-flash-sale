@@ -1,0 +1,18 @@
+=== Blinkut k6 Summary: browse ===
+BASE_URL:              https://blinkut-kunal.duckdns.org
+Total HTTP requests:   35178
+Throughput:            879.4 req/s
+Overall latency:       p50=16.0 ms  p95=264.8 ms  max=1211.8 ms
+Browse latency:        p50=16.0 ms  p95=264.8 ms  max=1211.8 ms
+200 OK:                35178
+409 Sold Out:          0  (counted separately from errors)
+429 Shed Total:        0  (counted separately from errors)
+  - rate_limit (user): 0
+  - rate_limit (ip):   0
+  - waiting_room:      0
+  - overloaded:        0
+  - other:             0
+Unexpected errors:     0  (0.00%)
+  - 503: 0, 502: 0, 504: 0, 500: 0, 404: 0, net/timeout(0): 0, other: 0
+Target RPS:            1000 req/s (30s) across 500 stores
+Next step: verify oversell_violations_total == 0 in PostgreSQL on the server.

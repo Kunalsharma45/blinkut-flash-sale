@@ -1,0 +1,23 @@
+time="2026-12-26T10:20:46Z" level=warning msg="Insufficient VUs, reached 600 active VUs and cannot initialize more" executor=ramping-arrival-rate scenario=hot_product_hammer
+=== Blinkut k6 Summary: hot-product ===
+BASE_URL:              https://blinkut-kunal.duckdns.org
+Total HTTP requests:   33239
+Throughput:            821.4 req/s
+Overall latency:       p50=6.2 ms  p95=517.9 ms  max=3210.1 ms
+Reserve latency:       p50=6.2 ms  p95=518.0 ms  max=3210.1 ms
+200 OK:                500
+409 Sold Out:          32738  (counted separately from errors)
+429 Shed Total:        0  (counted separately from errors)
+  - rate_limit (user): 0
+  - rate_limit (ip):   0
+  - waiting_room:      0
+  - overloaded:        0
+  - other:             0
+Unexpected errors:     0  (0.00%)
+  - 503: 0, 502: 0, 504: 0, 500: 0, 404: 0, net/timeout(0): 0, other: 0
+Target store/product:  syd-hot-rerun/syd-prod
+Seeded stock / users:  500 / 1000
+Target RPS:            1000 req/s (30s)
+Client oversell check: PASS (500 <= 500 stock)
+Next step: verify oversell_violations_total == 0 in PostgreSQL on the server.
+time="2026-12-26T10:21:22Z" level=error msg="thresholds on metrics 'blinkut_reserve_duration' have been crossed"

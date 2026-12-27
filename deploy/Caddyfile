@@ -11,7 +11,7 @@ blinkut-kunal.duckdns.org {
     }
     handle {
         reverse_proxy 127.0.0.1:3000 127.0.0.1:3002 {
-            health_uri /health/ready
+            health_uri /health/live
         }
     }
 }

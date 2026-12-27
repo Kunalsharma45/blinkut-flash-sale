@@ -101,7 +101,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tools 
 
 ## Test Logins
 
-Demo logins for judges. The Grafana login is read-only. No admin passwords or service secrets are committed.
+Demo logins for judges. The Grafana login uses the read-only `Viewer` role (the Grafana admin password is not committed). The Ops Copilot Basic Auth login uses username `admin` and its demo password is listed below; all Ops Copilot routes (`GET /`, `GET /api/tools`, `POST /api/chat`, `GET /api/ops/restock-suggestions`) are read-only and cannot modify stock, orders, config, or DLQs. No database, Redis, JWT, webhook, or internal service secrets are committed.
 
 | Surface | URL | Username | Password |
 | --- | --- | --- | --- |

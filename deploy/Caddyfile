@@ -1,0 +1,17 @@
+blinkut-kunal.duckdns.org {
+    redir / /docs 302
+    handle /api/ops/* {
+        reverse_proxy 127.0.0.1:3008
+    }
+    handle /grafana/* {
+        reverse_proxy 127.0.0.1:3009
+    }
+    handle_path /ops/* {
+        reverse_proxy 127.0.0.1:3008
+    }
+    handle {
+        reverse_proxy 127.0.0.1:3000 127.0.0.1:3002 {
+            health_uri /health/ready
+        }
+    }
+}

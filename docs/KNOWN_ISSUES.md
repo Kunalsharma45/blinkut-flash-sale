@@ -33,3 +33,18 @@ Open issues observed during testing whose root cause is not yet conclusively pro
   - Note: `inventory` and `checkout` consumers currently process one row inside the batch transaction (unlike `catalog`'s coalesced `UNNEST` `batchHandler`).
 - **Data correctness impact:** None (`0` oversell, `0` duplicate charges, `2,000/2,000` reached `CONFIRMED`).
 - **Next step:** Profile per-hop latency under k6 on the AWS VM in Phase 6 before changing webhook worker concurrency or adding batched `confirm`/`order` handlers.
+
+## 3. Additional Code & Load Review Findings (2026-12-27)
+
+Deferred intentionally before the submission deadline to avoid risky changes:
+
+- **Post-`5780441` hot-product `p95` regression:** `sydney-hot-1000-after.txt` (`1000` maxVUs, `759` waiting-room `429`s) hit reserve `p95=1329.4 ms` and `sydney-hot-1000-rerun.txt` (`600` maxVUs, `0` `429`s) hit `p95=518.0 ms`, worse than pre-fix `sydney-hot-1000.txt` (`p95=275.8 ms`), despite `p50` improving (`7.4 → 6.2–6.4 ms`). Not yet profiled on the 2-vCPU VM.
+- **Consumer exit-on-fatal tradeoff during long broker outages:** `IdempotentConsumer` now exits with code `1` in `NODE_ENV=production` if `consumeLoop` throws or ends unexpectedly (so Docker restarts dead consumers instead of leaving silent zombies). During an extended Redpanda outage, services with consumers will restart with Docker backoff until Redpanda returns.
+- **Single-point-of-failure dependencies:** `checkout` calls `http://inventory-1:3001` directly for synchronous `begin-payment` (no load balancer to `inventory-2`); `checkout`, `payment-mock`, and `notification` run single replicas; single Postgres instance and single Redpanda broker (no multi-AZ HA).
+- **`outbox.ts` advisory-lock drop window (at-least-once):** if the advisory-lock socket drops between checking `this.hasLock` and `producer.send()`, two relays can briefly emit duplicate events. Safe because all consumers deduplicate via `processed_events`.
+- **Stale `waiting_room_queue_depth` gauge & single-gateway `eval/setup` invalidation:** the queue depth gauge updates only during `/api/cart/reserve` requests; `POST /api/eval/setup` invalidates `store_id` only on the gateway replica that served it (the peer replica refreshes within `GATEWAY_BROWSE_CACHE_TTL_MS <= 1000 ms`).
+- **Legacy waiting-room entries across rolling deploy:** any `:queue` member written before `:queue_seen` existed expires naturally within the `60 s` queue TTL (or immediately on `eval/setup`).
+- **Unused `CATALOG_SWR_MS` env var:** still parsed in `services/catalog/src/config.ts` for env compatibility after `5780441` replaced the 5 s SWR loop with raw pre-serialized JSON caching (`30–40 s` jittered TTL + active invalidation).
+- **Per-request `pino` JSON logging overhead:** every `200 OK` writes a JSON line on both `gateway` and `catalog`, consuming CPU/I/O on the 2-vCPU VM at `1,000+ req/s`.
+- **Readiness checks do not probe Kafka:** `/health/ready` checks Postgres (and `inventory` on `gateway`) so transient broker blips do not fail HTTP readiness while outbox buffering runs; dead consumer streams now trigger container restart via Fix 2.
+- **Published demo logins in `README.md`:** read-only Grafana `judge` login and Ops Copilot demo login are intentionally published per owner approval for grading; rotate them after evaluation.

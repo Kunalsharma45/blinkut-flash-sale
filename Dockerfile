@@ -158,3 +158,14 @@ COPY --from=build /app/services/ops-copilot/dist ./services/ops-copilot/dist
 USER node
 EXPOSE 3008
 CMD ["node", "services/ops-copilot/dist/server.js"]
+
+FROM node:24.24.0-slim AS dlq
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages/shared/package.json ./packages/shared/
+COPY --from=build /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=build /app/packages/shared/dist ./packages/shared/dist
+USER node
+ENTRYPOINT ["node", "packages/shared/dist/cli/dlq.js"]

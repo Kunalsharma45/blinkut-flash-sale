@@ -64,3 +64,19 @@ services:
         condition: service_completed_successfully
     networks:
       - blinkut_net
+
+  dlq:
+    profiles: ["tools"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dlq
+    restart: "no"
+    environment:
+      NODE_ENV: production
+      KAFKA_BROKERS: redpanda:9092
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    networks:
+      - blinkut_net

@@ -60,6 +60,8 @@ export interface GatewayConfig {
   rateLimitIpRefillPerSec?: number;
   waitingRoomCapacity?: number;
   waitingRoomLeaseMs?: number;
+  waitingRoomQueueTtlMs?: number;
+  waitingRoomQueueMemberTtlMs?: number;
   upstreamTimeoutMs?: number;
   upstreamMaxSockets?: number;
   maxInFlightUpstream?: number;

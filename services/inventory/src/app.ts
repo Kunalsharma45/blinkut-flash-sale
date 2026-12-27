@@ -969,6 +969,7 @@ export async function createInventoryApp(config: InventoryConfig): Promise<Inven
         REDIS_KEYS.waitingRoom(storeId, productId),
         REDIS_KEYS.waitingRoomActive(storeId, productId),
         REDIS_KEYS.waitingRoomQueue(storeId, productId),
+        REDIS_KEYS.waitingRoomQueueSeen(storeId, productId),
         REDIS_KEYS.waitingRoomSeq(storeId, productId),
       );
     } catch (err) {

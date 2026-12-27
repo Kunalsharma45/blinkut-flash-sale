@@ -297,6 +297,8 @@ export async function createGatewayApp(
         ipRefillPerSec: config.rateLimitIpRefillPerSec ?? 2_000,
         waitingRoomCapacity: config.waitingRoomCapacity ?? 600,
         waitingRoomLeaseMs: config.waitingRoomLeaseMs ?? 10_000,
+        waitingRoomQueueTtlMs: config.waitingRoomQueueTtlMs,
+        waitingRoomQueueMemberTtlMs: config.waitingRoomQueueMemberTtlMs,
       })
     : null;
 

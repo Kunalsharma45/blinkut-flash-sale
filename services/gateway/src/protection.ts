@@ -16,6 +16,7 @@ export interface ReserveProtectionConfig {
   waitingRoomCapacity: number;
   waitingRoomLeaseMs: number;
   waitingRoomQueueTtlMs?: number;
+  waitingRoomQueueMemberTtlMs?: number;
 }
 
 export type WaitingRoomResult =
@@ -25,11 +26,13 @@ export type WaitingRoomResult =
 export class ReserveProtection {
   private readonly cfg: ReserveProtectionConfig;
   private readonly queueTtlMs: number;
+  private readonly queueMemberTtlMs: number;
   private lastQueueDepth = 0;
 
   constructor(cfg: ReserveProtectionConfig) {
     this.cfg = cfg;
     this.queueTtlMs = cfg.waitingRoomQueueTtlMs ?? 60_000;
+    this.queueMemberTtlMs = cfg.waitingRoomQueueMemberTtlMs ?? 15_000;
   }
 
   get queueDepth(): number {
@@ -110,15 +113,17 @@ export class ReserveProtection {
     try {
       const res = (await this.cfg.redis.eval(
         WAITING_ROOM_ENTER_LUA,
-        3,
+        4,
         REDIS_KEYS.waitingRoomActive(storeId, productId),
         REDIS_KEYS.waitingRoomQueue(storeId, productId),
         REDIS_KEYS.waitingRoomSeq(storeId, productId),
+        REDIS_KEYS.waitingRoomQueueSeen(storeId, productId),
         userId,
         String(this.cfg.waitingRoomCapacity),
         String(Date.now()),
         String(this.cfg.waitingRoomLeaseMs),
         String(this.queueTtlMs),
+        String(this.queueMemberTtlMs),
       )) as [number, number, number, number];
 
       const admitted = Number(res[0]) === 1;

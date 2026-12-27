@@ -439,4 +439,60 @@ describe('Phase 5 Gateway Spike Protection, Waiting Room & Isolation', () => {
       await new Promise<void>((res) => slowInv.close(() => res()));
     }
   });
+
+  it('prunes ghost queued users who never retry so new users are not stuck on 429', async () => {
+    const gateway = await createGatewayApp({
+      port: 0,
+      host: '127.0.0.1',
+      logLevel: 'silent',
+      jwtSecret: JWT_SECRET,
+      internalServiceToken: SERVICE_TOKEN,
+      enableEval: true,
+      inventoryUrls: [invUrl],
+      catalogUrls: [catalogUrl],
+      redisUrl: redisContainer.getConnectionUrl(),
+      waitingRoomCapacity: 1,
+      waitingRoomLeaseMs: 10_000,
+      waitingRoomQueueTtlMs: 60_000,
+      waitingRoomQueueMemberTtlMs: 300,
+    });
+    const url = await gateway.listen({ port: 0, host: '127.0.0.1' });
+
+    try {
+      const setupRes = await fetch(`${url}/api/eval/setup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ store_id: 'wq-ghost-s', product_id: 'wq-ghost-p', stock: 10, users: 3 }),
+      });
+      expect(setupRes.status).toBe(200);
+      const { users } = (await setupRes.json()) as { users: Array<{ id: string; token: string }> };
+
+      // Fill the single active slot with user 0.
+      await redis.zadd(REDIS_KEYS.waitingRoomActive('wq-ghost-s', 'wq-ghost-p'), Date.now() + 30_000, users[0]!.id);
+
+      // User 1 enters the queue (gets 429 queue_position=1) and then abandons (never retries).
+      const ghost = await fetch(`${url}/api/cart/reserve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${users[1]!.token}` },
+        body: JSON.stringify({ store_id: 'wq-ghost-s', product_id: 'wq-ghost-p', qty: 1 }),
+      });
+      expect(ghost.status).toBe(429);
+      expect(((await ghost.json()) as { queue_position: number }).queue_position).toBe(1);
+
+      // Wait past member TTL (300ms), keeping the queue TTL (60s) alive.
+      await new Promise((r) => setTimeout(r, 450));
+
+      // Free the active slot — ghost user 1 must be pruned so user 2 is admitted immediately (200, not 429!).
+      await redis.zrem(REDIS_KEYS.waitingRoomActive('wq-ghost-s', 'wq-ghost-p'), users[0]!.id);
+      const newcomer = await fetch(`${url}/api/cart/reserve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${users[2]!.token}` },
+        body: JSON.stringify({ store_id: 'wq-ghost-s', product_id: 'wq-ghost-p', qty: 1 }),
+      });
+      expect(newcomer.status).toBe(200);
+    } finally {
+      gateway.server.closeAllConnections();
+      await gateway.close();
+    }
+  });
 });

@@ -15,6 +15,8 @@ export const REDIS_KEYS = {
     `blinkut:v1:wq:${storeId}:${productId}:active`,
   waitingRoomQueue: (storeId: string, productId: string): string =>
     `blinkut:v1:wq:${storeId}:${productId}:queue`,
+  waitingRoomQueueSeen: (storeId: string, productId: string): string =>
+    `blinkut:v1:wq:${storeId}:${productId}:queue_seen`,
   waitingRoomSeq: (storeId: string, productId: string): string =>
     `blinkut:v1:wq:${storeId}:${productId}:seq`,
 } as const;
@@ -152,11 +154,13 @@ return {0, retryAfter}
  * KEYS[1] = active leases zset (member=user_id, score=leaseExpiryMs)
  * KEYS[2] = waiting queue zset (member=user_id, score=seq)
  * KEYS[3] = sequence counter key
+ * KEYS[4] = queue heartbeat zset (member=user_id, score=expiresAtMs)
  * ARGV[1] = user_id
  * ARGV[2] = capacity (max concurrent active users)
  * ARGV[3] = nowMs
  * ARGV[4] = leaseMs
  * ARGV[5] = queueTtlMs
+ * ARGV[6] = queueMemberTtlMs (ghost users who stop retrying are pruned)
  *
  * Returns { admitted (1|0), queuePosition (0 if admitted, 1-based if queued), activeCount, queueDepth }.
  */
@@ -166,8 +170,17 @@ local capacity = tonumber(ARGV[2])
 local nowMs = tonumber(ARGV[3])
 local leaseMs = tonumber(ARGV[4])
 local queueTtlMs = tonumber(ARGV[5])
+local memberTtlMs = tonumber(ARGV[6]) or 15000
 
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', nowMs)
+
+local expired = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', nowMs, 'LIMIT', 0, 500)
+if #expired > 0 then
+  for i = 1, #expired do
+    redis.call('ZREM', KEYS[2], expired[i])
+    redis.call('ZREM', KEYS[4], expired[i])
+  end
+end
 
 local activeScore = redis.call('ZSCORE', KEYS[1], userId)
 local activeCount = redis.call('ZCARD', KEYS[1])
@@ -189,6 +202,7 @@ if availableSlots > 0 then
   local rank = redis.call('ZRANK', KEYS[2], userId)
   if rank ~= false and rank < availableSlots then
     redis.call('ZREM', KEYS[2], userId)
+    redis.call('ZREM', KEYS[4], userId)
     redis.call('ZADD', KEYS[1], nowMs + leaseMs, userId)
     redis.call('PEXPIRE', KEYS[1], math.max(queueTtlMs, leaseMs * 2))
     return {1, 0, activeCount + 1, math.max(0, queueLen - 1)}
@@ -201,7 +215,9 @@ if existingScore == false then
   redis.call('PEXPIRE', KEYS[3], queueTtlMs)
   redis.call('ZADD', KEYS[2], seq, userId)
 end
+redis.call('ZADD', KEYS[4], nowMs + memberTtlMs, userId)
 redis.call('PEXPIRE', KEYS[2], queueTtlMs)
+redis.call('PEXPIRE', KEYS[4], math.max(queueTtlMs, memberTtlMs * 2))
 
 local pos = redis.call('ZRANK', KEYS[2], userId)
 local finalQueueLen = redis.call('ZCARD', KEYS[2])

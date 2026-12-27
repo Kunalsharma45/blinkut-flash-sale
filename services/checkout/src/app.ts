@@ -48,6 +48,8 @@ interface OrderRow {
   payment_deadline_at: Date;
   created_at: Date;
   updated_at: Date;
+  recovery_attempts?: number;
+  next_recovery_at?: Date | null;
 }
 
 interface IdempotencyRow {
@@ -108,6 +110,7 @@ export interface CheckoutAppHandle {
   app: FastifyInstance;
   pool: PgPool;
   runTimeoutSweepOnce: () => Promise<number>;
+  runRecoverySweepOnce: () => Promise<number>;
   close: () => Promise<void>;
 }
 
@@ -289,6 +292,152 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
     return count;
   }
 
+  const recoveryAgeMs = config.recoveryAgeMs ?? 30_000;
+  const recoveryBaseBackoffMs = config.recoveryBaseBackoffMs ?? 15_000;
+  const recoveryMaxAttempts = config.recoveryMaxAttempts ?? 8;
+  const recoveryBatchSize = config.recoveryBatchSize ?? 10;
+
+  async function recoverOneStuckOrder(): Promise<boolean> {
+    const recovered = await withTransaction(pool, async (client) => {
+      const sel = await client.query<OrderRow & { recovery_attempts: number }>(
+        `SELECT id, user_id, reservation_id, store_id, product_id, qty, status, payment_id,
+                correlation_id, version, payment_deadline_at, created_at, updated_at,
+                recovery_attempts, next_recovery_at
+         FROM orders
+         WHERE status IN ('PAID', 'REFUND_PENDING')
+           AND recovery_attempts < $1
+           AND (
+             (next_recovery_at IS NULL AND updated_at <= now() - ($2::text || ' milliseconds')::interval)
+             OR (next_recovery_at IS NOT NULL AND next_recovery_at <= now())
+           )
+         ORDER BY COALESCE(next_recovery_at, updated_at) ASC, id ASC
+         LIMIT 1
+         FOR UPDATE SKIP LOCKED`,
+        [recoveryMaxAttempts, String(recoveryAgeMs)],
+      );
+      const order = sel.rows[0];
+      if (!order) {
+        return null;
+      }
+
+      const key = buildPartitionKey(order.store_id, order.product_id);
+      const orderVersion = Number(order.version);
+
+      if (order.status === 'PAID') {
+        const confirmEnv = createEventEnvelope({
+          type: 'inventory.confirm.requested',
+          correlation_id: order.correlation_id,
+          causation_id: null,
+          key,
+          aggregate_version: orderVersion,
+          data: {
+            order_id: order.id,
+            reservation_id: order.reservation_id,
+            store_id: order.store_id,
+            product_id: order.product_id,
+            qty: order.qty,
+          },
+        });
+        await insertOutboxEvent(client, TOPICS.INVENTORY_COMMANDS, confirmEnv);
+      } else {
+        const histRes = await client.query<{ reason: string }>(
+          `SELECT reason
+           FROM order_history
+           WHERE order_id = $1 AND to_status = 'REFUND_PENDING'
+           ORDER BY id DESC
+           LIMIT 1`,
+          [order.id],
+        );
+        const reason = histRes.rows[0]?.reason ?? 'refund_recovery';
+        const refundEnv = createEventEnvelope({
+          type: 'refund.requested',
+          correlation_id: order.correlation_id,
+          causation_id: null,
+          key,
+          aggregate_version: orderVersion,
+          data: {
+            order_id: order.id,
+            payment_id: order.payment_id,
+            reservation_id: order.reservation_id,
+            store_id: order.store_id,
+            product_id: order.product_id,
+            qty: order.qty,
+            reason,
+          },
+        });
+        await insertOutboxEvent(client, TOPICS.PAYMENT_COMMANDS, refundEnv);
+      }
+
+      const nextAttempts = order.recovery_attempts + 1;
+      const exhausted = nextAttempts >= recoveryMaxAttempts;
+      const backoffMs = Math.min(120_000, recoveryBaseBackoffMs * 2 ** order.recovery_attempts);
+
+      // Deliberately do NOT modify updated_at or status during recovery sweeps.
+      await client.query(
+        `UPDATE orders
+         SET recovery_attempts = $2,
+             next_recovery_at = CASE
+               WHEN $3::boolean THEN NULL
+               ELSE now() + ($4::text || ' milliseconds')::interval
+             END
+         WHERE id = $1
+           AND status = $5
+           AND recovery_attempts = $6`,
+        [order.id, nextAttempts, exhausted, String(backoffMs), order.status, order.recovery_attempts],
+      );
+
+      return {
+        orderId: order.id,
+        status: order.status,
+        correlationId: order.correlation_id,
+        attempts: nextAttempts,
+        exhausted,
+        backoffMs,
+      };
+    });
+
+    if (!recovered) {
+      return false;
+    }
+
+    if (recovered.exhausted) {
+      logger.error(
+        {
+          order_id: recovered.orderId,
+          status: recovered.status,
+          correlation_id: recovered.correlationId,
+          recovery_attempts: recovered.attempts,
+        },
+        'checkout_order_recovery_exhausted',
+      );
+    } else {
+      logger.warn(
+        {
+          order_id: recovered.orderId,
+          status: recovered.status,
+          correlation_id: recovered.correlationId,
+          recovery_attempts: recovered.attempts,
+          next_backoff_ms: recovered.backoffMs,
+        },
+        'checkout_order_recovery_dispatched',
+      );
+    }
+    relay?.wake();
+    return true;
+  }
+
+  async function runRecoverySweepOnce(): Promise<number> {
+    let count = 0;
+    for (let i = 0; i < recoveryBatchSize; i += 1) {
+      const didRecover = await recoverOneStuckOrder();
+      if (!didRecover) {
+        break;
+      }
+      count += 1;
+    }
+    return count;
+  }
+
   let sweeperRunning = false;
   let activeSweepPromise: Promise<void> | null = null;
   const sweeperTimer = setInterval(() => {
@@ -296,7 +445,7 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
       return;
     }
     sweeperRunning = true;
-    activeSweepPromise = runTimeoutSweepOnce()
+    activeSweepPromise = Promise.all([runTimeoutSweepOnce(), runRecoverySweepOnce()])
       .then(() => undefined)
       .catch((err: unknown) => {
         logger.error(
@@ -327,6 +476,7 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
         handler: async ({ client, envelope }) => {
           if (
             envelope.type !== 'stock.confirmed' &&
+            envelope.type !== 'inventory.already_confirmed' &&
             envelope.type !== 'inventory.confirm_rejected'
           ) {
             return;
@@ -351,7 +501,16 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
 
           const key = buildPartitionKey(order.store_id, order.product_id);
 
-          if (envelope.type === 'stock.confirmed') {
+          if (
+            envelope.type === 'stock.confirmed' ||
+            envelope.type === 'inventory.already_confirmed'
+          ) {
+            if (
+              envelope.type === 'inventory.already_confirmed' &&
+              envelope.data['reservation_id'] !== order.reservation_id
+            ) {
+              return;
+            }
             const upd = await client.query<{ version: string }>(
               `UPDATE orders
                SET status = 'CONFIRMED',
@@ -368,8 +527,14 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
 
             await client.query(
               `INSERT INTO order_history (order_id, from_status, to_status, reason, correlation_id)
-               VALUES ($1, 'PAID', 'CONFIRMED', 'stock_confirmed', $2)`,
-              [order.id, order.correlation_id],
+               VALUES ($1, 'PAID', 'CONFIRMED', $2, $3)`,
+              [
+                order.id,
+                envelope.type === 'inventory.already_confirmed'
+                  ? 'inventory_already_confirmed'
+                  : 'stock_confirmed',
+                order.correlation_id,
+              ],
             );
 
             const confirmedEnv = createEventEnvelope({
@@ -1167,6 +1332,7 @@ export async function createCheckoutApp(config: CheckoutConfig): Promise<Checkou
     app,
     pool,
     runTimeoutSweepOnce,
+    runRecoverySweepOnce,
     close: async () => {
       clearInterval(sweeperTimer);
       await app.close();

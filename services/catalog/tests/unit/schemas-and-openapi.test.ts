@@ -87,6 +87,15 @@ const SAMPLE_EVENTS: ReadonlyArray<{ type: string; data: Record<string, unknown>
     },
   },
   {
+    type: 'inventory.already_confirmed',
+    data: {
+      store_id: 'store-001',
+      product_id: 'prod-01',
+      reservation_id: randomUUID(),
+      order_id: randomUUID(),
+    },
+  },
+  {
     type: 'inventory.confirm.requested',
     data: {
       order_id: randomUUID(),
@@ -218,7 +227,7 @@ const SAMPLE_EVENTS: ReadonlyArray<{ type: string; data: Record<string, unknown>
 ];
 
 describe('Phase 4 Event JSON Schemas & OpenAPI', () => {
-  it('validates all 16 event envelopes (including payment.void.requested) against docs/events/*.schema.json', () => {
+  it('validates all 17 event envelopes (including inventory.already_confirmed and payment.void.requested) against docs/events/*.schema.json', () => {
     const ajv = new Ajv2020({ strict: true, allErrors: true });
     addFormats(ajv);
 

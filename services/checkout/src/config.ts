@@ -14,6 +14,7 @@ const CheckoutEnvSchema = z.object({
   CHECKOUT_PAYMENT_TIMEOUT_SECONDS: positiveIntFromEnv(60),
   BEGIN_PAYMENT_TIMEOUT_MS: positiveIntFromEnv(1_000),
   SWEEPER_INTERVAL_MS: positiveIntFromEnv(1_000),
+  ORDER_RECOVERY_AGE_MS: positiveIntFromEnv(30_000),
   WEBHOOK_MAX_SKEW_SECONDS: positiveIntFromEnv(300),
   CIRCUIT_BREAKER_THRESHOLD: positiveIntFromEnv(5),
   CIRCUIT_BREAKER_OPEN_MS: positiveIntFromEnv(5_000),
@@ -36,6 +37,10 @@ export interface CheckoutConfig {
   paymentTimeoutSeconds: number;
   beginPaymentTimeoutMs: number;
   sweeperIntervalMs: number;
+  recoveryAgeMs?: number;
+  recoveryBaseBackoffMs?: number;
+  recoveryMaxAttempts?: number;
+  recoveryBatchSize?: number;
   webhookMaxSkewSeconds?: number;
   circuitBreakerThreshold?: number;
   circuitBreakerOpenMs?: number;
@@ -66,6 +71,7 @@ export function loadCheckoutConfig(
     paymentTimeoutSeconds: env.CHECKOUT_PAYMENT_TIMEOUT_SECONDS,
     beginPaymentTimeoutMs: env.BEGIN_PAYMENT_TIMEOUT_MS,
     sweeperIntervalMs: env.SWEEPER_INTERVAL_MS,
+    recoveryAgeMs: env.ORDER_RECOVERY_AGE_MS,
     webhookMaxSkewSeconds: env.WEBHOOK_MAX_SKEW_SECONDS,
     circuitBreakerThreshold: env.CIRCUIT_BREAKER_THRESHOLD,
     circuitBreakerOpenMs: env.CIRCUIT_BREAKER_OPEN_MS,

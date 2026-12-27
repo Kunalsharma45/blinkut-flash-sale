@@ -69,6 +69,31 @@ export async function confirmReservationTx(
     return { code: 404, body: { error: 'reservation_not_found' }, emittedEvent: false };
   }
   if (reservation.status === 'CONFIRMED') {
+    if (params.orderId !== null && reservation.order_id === params.orderId) {
+      const alreadyEnv = createEventEnvelope({
+        type: 'inventory.already_confirmed',
+        correlation_id: params.correlationId,
+        causation_id: params.causationId,
+        key: buildPartitionKey(reservation.store_id, reservation.product_id),
+        aggregate_version: 0,
+        data: {
+          store_id: reservation.store_id,
+          product_id: reservation.product_id,
+          reservation_id: reservation.id,
+          order_id: reservation.order_id,
+        },
+      });
+      await insertOutboxEvent(client, TOPICS.INVENTORY_EVENTS, alreadyEnv);
+      return {
+        code: 200,
+        body: {
+          reservation_id: reservation.id,
+          order_id: reservation.order_id,
+          status: 'CONFIRMED',
+        },
+        emittedEvent: true,
+      };
+    }
     return {
       code: 200,
       body: {

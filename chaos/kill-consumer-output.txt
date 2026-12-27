@@ -1,0 +1,32 @@
+[1/6] Configuring payment-mock: delay=2000-4000ms, failureRate=0, droppedRate=0, autoWebhooksEnabled=true
+[2/6] Seeding chaos-kill-1798369231/prod-1 stock=25 users=20 and submitting 20 orders...
+Created 20 orders for chaos-kill-1798369231
+[3/6] SIGKILLing checkout while orders are unfinished, then restarting...
+ Container blinkut-checkout-1 Killing 
+ Container blinkut-checkout-1 Killed 
+ Container blinkut-checkout-1 Starting 
+ Container blinkut-checkout-1 Started 
+[ok] checkout is healthy
+[4/6] SIGKILLing inventory-1, restarting, then SIGKILLing inventory-2 and restarting...
+ Container blinkut-inventory-1-1 Killing 
+ Container blinkut-inventory-1-1 Killed 
+ Container blinkut-inventory-1-1 Starting 
+ Container blinkut-inventory-1-1 Started 
+[ok] inventory-1 is healthy
+ Container blinkut-inventory-2-1 Killing 
+ Container blinkut-inventory-2-1 Killed 
+ Container blinkut-inventory-2-1 Starting 
+ Container blinkut-inventory-2-1 Started 
+[ok] inventory-2 is healthy
+[5/6] Waiting up to 120s for all 20 orders to reach CONFIRMED/CANCELLED/REFUNDED...
+Order statuses: {"CONFIRMED":0,"CANCELLED":0,"REFUNDED":20,"OTHER":0}
+[6/6] Checking duplicate confirms/refunds and inventory oversell audit...
+terminal_orders_in_db=20
+max_confirmed_history_per_order=0
+max_refunded_history_per_order=1
+max_order_confirmed_outbox_per_order=0
+max_order_refunded_outbox_per_order=1
+max_payment_mock_refunds_per_order=1
+inventory_audit={"violations":[],"oversell_violations_total":0,"checked_at":"2026-12-27T11:03:45.662Z"}
+PASS: chaos/kill-consumer.sh verified all 20 orders terminal, 0 duplicate confirms/refunds, 0 oversell violations.
+[ok] restored payment-mock runtime config

@@ -354,6 +354,41 @@ describe('Phase 5 Ops Copilot, MCP Server & Metrics Hygiene', () => {
     }
   });
 
+  it('includes gateway errors on /api/checkout for checkout questions', async () => {
+    const seenQueries: string[] = [];
+    const baseFetch = makeMockFetch({
+      promByQuery: (q) => {
+        seenQueries.push(q);
+        if (q.includes('status=~"5.."') && q.includes('service="gateway"') && q.includes('route="/api/checkout"')) {
+          return [{ metric: { service: 'gateway', route: '/api/checkout', status: '503' }, value: [1, '4'] }];
+        }
+        if (q.includes('status="429"') && q.includes('service="gateway"') && q.includes('route="/api/checkout"')) {
+          return [{ metric: { service: 'gateway', route: '/api/checkout', status: '429' }, value: [1, '7'] }];
+        }
+        return [];
+      },
+    });
+
+    const report = await explainErrorSpikeTool(
+      {
+        prometheusUrl: 'http://prom:9090',
+        lokiUrl: 'http://loki:3100',
+        inventoryUrl: 'http://inv:3001',
+        internalServiceToken: 'test-token-at-least-16-chars',
+        kafkaBrokers: ['localhost:19092'],
+        defaultTimezone: 'Asia/Kolkata',
+        fetchImpl: baseFetch,
+        listDlqImpl: () => Promise.resolve([]),
+      },
+      { question: 'why did checkout errors spike at 16:49?' },
+    );
+
+    expect(seenQueries.some((q) => q.includes('service="gateway"') && q.includes('route="/api/checkout"'))).toBe(true);
+    expect(report.numbers.http_5xx).toBe(4);
+    expect(report.numbers.http_429).toBe(7);
+    expect(report.incident_type).toBe('rate_limit');
+  });
+
   it('never emits user_id or order_id labels in Prometheus RED metrics', () => {
     const metrics = new ServiceMetrics('checkout', 'checkout-1');
     metrics.recordHttp('/internal/orders/:id', 'GET', 200, 0.042);

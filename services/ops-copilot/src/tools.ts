@@ -193,12 +193,31 @@ export async function getRedMetricsTool(
   const svcPart = args.service ? `service="${sanitizeLogQlValue(args.service)}",` : '';
   const nonNoiseFilter = `${svcPart}route!~"/health/.*|/metrics"`;
 
+  // For checkout questions, union checkout's own series with gateway's /api/checkout
+  // series so gateway-level 503/429 responses are never missed.
+  const includeGatewayCheckout = args.service === 'checkout';
+  const httpQuery = (
+    fn: 'rate' | 'increase',
+    extraLabels: string,
+    groupBy: string,
+  ): string => {
+    const primary = `sum by (${groupBy}) (${fn}(http_requests_total{${nonNoiseFilter}${extraLabels}}[${win}]))`;
+    if (!includeGatewayCheckout) {
+      return primary;
+    }
+    const gw = `sum by (${groupBy}) (${fn}(http_requests_total{service="gateway",route="/api/checkout"${extraLabels}}[${win}]))`;
+    return `(${primary} or ${gw})`;
+  };
+  const p95Query = includeGatewayCheckout
+    ? `histogram_quantile(0.95, (sum by (le, service, route) (rate(http_request_duration_seconds_bucket{${nonNoiseFilter}}[${win}])) or sum by (le, service, route) (rate(http_request_duration_seconds_bucket{service="gateway",route="/api/checkout"}[${win}]))))`
+    : `histogram_quantile(0.95, sum by (le, service, route) (rate(http_request_duration_seconds_bucket{${nonNoiseFilter}}[${win}])))`;
+
   const queries: Record<string, string> = {
-    rps: `sum by (service, route, status) (rate(http_requests_total{${nonNoiseFilter}}[${win}]))`,
-    error_rate: `sum by (service, route, status) (increase(http_requests_total{${nonNoiseFilter},status=~"5..|429"}[${win}]))`,
-    http_5xx: `sum by (service, route, status) (increase(http_requests_total{${nonNoiseFilter},status=~"5.."}[${win}]))`,
-    http_429: `sum by (service, route, status) (increase(http_requests_total{${nonNoiseFilter},status="429"}[${win}]))`,
-    p95_seconds: `histogram_quantile(0.95, sum by (le, service, route) (rate(http_request_duration_seconds_bucket{${nonNoiseFilter}}[${win}])))`,
+    rps: httpQuery('rate', '', 'service, route, status'),
+    error_rate: httpQuery('increase', ',status=~"5..|429"', 'service, route, status'),
+    http_5xx: httpQuery('increase', ',status=~"5.."', 'service, route, status'),
+    http_429: httpQuery('increase', ',status="429"', 'service, route, status'),
+    p95_seconds: p95Query,
     payment_outcomes: `sum by (outcome) (increase(payment_outcomes_total[${win}]))`,
     checkout_outcomes: `sum by (outcome) (increase(checkout_order_outcomes_total[${win}]))`,
     orders_pending_payment: `max_over_time(checkout_orders_pending_payment[${win}])`,

@@ -71,7 +71,7 @@ node scripts/start.mjs
 Never commit `.env`. See [.env.example](.env.example) for the full template:
 - **Databases / Broker:** `POSTGRES_SUPERUSER_PASSWORD`, `INVENTORY_DB_PASSWORD`, `CHECKOUT_DB_PASSWORD`, `CATALOG_DB_PASSWORD`, `PAYMENT_MOCK_DB_PASSWORD`, `NOTIFICATION_DB_PASSWORD`, `REDIS_PASSWORD`
 - **Auth & Webhooks:** `JWT_SECRET`, `INTERNAL_SERVICE_TOKEN`, `PAYMENT_WEBHOOK_SECRET`, `ORDER_ID_NAMESPACE`
-- **Eval & Limits:** `ENABLE_EVAL` (`true` for grader/demo eval setup), `EVAL_MAX_STOCK`, `EVAL_MAX_USERS`, `MAX_RESERVE_QTY`, `GATEWAY_BROWSE_CACHE_TTL_MS` (`0..1000`, default `1000`), `RATE_LIMIT_USER_*`, `RATE_LIMIT_IP_*`, `WAITING_ROOM_CAPACITY` (`600`)
+- **Eval & Limits:** `ENABLE_EVAL` (`true` for grader/demo eval setup), `EVAL_MAX_STOCK`, `EVAL_MAX_USERS`, `MAX_RESERVE_QTY`, `ORDER_RECOVERY_AGE_MS` (`30000`), `GATEWAY_BROWSE_CACHE_TTL_MS` (`0..1000`, default `1000`), `RATE_LIMIT_USER_*`, `RATE_LIMIT_IP_*`, `WAITING_ROOM_CAPACITY` (`600`)
 - **Payment Mock:** `PAYMENT_MOCK_AUTO_WEBHOOKS` (default `true`), `PAYMENT_MOCK_FAILURE_RATE` (`.env.example` default `0.1`; live VM runs `0.02`), `PAYMENT_MOCK_DELAY_MIN_MS`/`MAX_MS`
 - **Observability & Copilot:** `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`, `OPS_COPILOT_USER`, `OPS_COPILOT_PASSWORD`, optional `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`
 
@@ -117,7 +117,8 @@ API test users: `POST /api/eval/setup` returns a token for each user in `users[]
 | Public API contract (`docs/SPEC.md` §4) | Done & live-verified | All 6 endpoints verified live, including signed/duplicate/bad-sig/stale webhook checks |
 | Zero-oversell inventory + lock ordering + epoch isolation | Done & tested | `oversell_violations_total = 0` across Tests 1–2, 500-burst, chaos, and live runs |
 | Checkout saga, idempotency, timeout void/refund | Done & tested | `pending_webhooks` retries survive restarts (`max_attempts=10`, `~26 s` window) |
-| Transactional outbox, DLQ CLI, offset-0 replay | Done & tested | 16 event JSON Schemas + `envelope.schema.json`; `inventory.events` unlimited retention |
+| Stuck `PAID` / `REFUND_PENDING` order recovery (`27b4b08`) | Integration-tested & deployed (not triggered live) | `003_order_recovery.sql` + `FOR UPDATE SKIP LOCKED` sweeper (`ORDER_RECOVERY_AGE_MS=30000`, backoff `15–120 s`, max `8` attempts); `inventory.already_confirmed`; `payment.refunded` re-emit with same `refund_id` |
+| Transactional outbox, DLQ CLI, offset-0 replay | Done & tested | 17 event JSON Schemas + `envelope.schema.json` (18 files in `docs/events/`); `inventory.events` unlimited retention; containerized `dlq` CLI added; **DLQ replay not tried live** |
 | CQRS catalog read model + raw JSON cache + `≤ 1 s` gateway coalescing | Done & live-verified (`5780441`) | `browse` at `1,000 req/s` improved `537.8 → 879.4 req/s`, `p95 1013.6 → 264.8 ms`, `108 → 0` errors (`PASS`); `2,000 req/s` capped at `960.2 req/s` (`p95=1487.2 ms`, `0` errors); **`3,000 req/s` not tested** |
 | Spike protection (sold-out `409`, token buckets, FIFO waiting room) | Done & live-verified | `500`-concurrent local burst gets `0` `429`s; post-fix `sydney-hot-1000-after` saw `759` waiting-room `429`s & `p95=1329.4 ms` (`rerun`: `0` `429`s, `p95=518.0 ms`, worse than pre-fix `275.8 ms`); fails open on Redis errors |
 | Observability (Prometheus, Loki, Alloy, Grafana) | Done & live | Retention sized for 30 GB disk (`3d/512MB` Prom, `72h` Loki, `10m × 3` Docker logs) |
@@ -126,9 +127,10 @@ API test users: `POST /api/eval/setup` returns a token for each user in `users[]
 | Bonus: Nearest store / Helm chart / web storefront / kill switch / notify-me | Not built | Prioritized correctness, observability, load evidence, and restock bonus before deadline |
 
 ### Known Limitations ([docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md))
-1. **Single-VM topology:** one Postgres instance and one Redpanda broker (no multi-AZ HA).
+1. **Single-VM / single-replica limits:** one Postgres instance and one Redpanda broker (no multi-AZ HA); `checkout`, `payment-mock`, and `notification` run single replicas; `checkout` calls `http://inventory-1:3001` directly for synchronous `begin-payment`.
 2. **Intermittent `read ECONNRESET` on Windows Docker Desktop bursts:** seen on early Run 01–02 of 500/1,000-way local bursts (`0` server errors, `0` oversell; root cause unproven without packet capture).
-3. **Hot-key checkout throughput:** `47 ops/s` (`2,000` `CONFIRMED` in `42.7 s`) on local single-host Testcontainers vs `157 ops/s` (`12.7 s`) on CI `ubuntu-latest`.
+3. **Hot-key checkout throughput:** `47 ops/s` (`2,000` `CONFIRMED` in `42.7 s` on `5780441`; earlier Phase 4.5–5 runs were `24–33 ops/s`) on local single-host Testcontainers vs `157 ops/s` (`12.7 s`) on CI `ubuntu-latest`.
+4. **Live validation gaps:** stuck `PAID`/`REFUND_PENDING` order recovery (`27b4b08`) is integration-tested and deployed, **not triggered live**; **DLQ replay is not tried live**; **`3,000 req/s` is not tested**.
 
 ## Tests & Chaos Checks
 
@@ -136,14 +138,26 @@ API test users: `POST /api/eval/setup` returns a token for each user in `users[]
 pnpm typecheck
 pnpm lint
 pnpm build
-pnpm test              # unit tests (12 files, 40 tests)
-pnpm test:integration  # Testcontainers: Postgres 18, Redis 8, Redpanda (includes chaos tests)
+pnpm test              # unit tests (14 files)
+pnpm test:integration  # Testcontainers: Postgres 18, Redis 8, Redpanda (includes chaos & recovery tests)
 ```
 
 Live Compose chaos script (restarts `inventory` consumers, `checkout` outbox relay, and `redpanda`, then checks DB invariants):
 
 ```bash
 COMPOSE_ARGS="-f docker-compose.yml -f docker-compose.prod.yml" ./chaos/run-chaos.sh
+```
+
+Local-only consumer kill chaos script (`SIGKILL`s `checkout`, `inventory-1`, and `inventory-2` mid-flow; saved local run in [chaos/kill-consumer-output.txt](chaos/kill-consumer-output.txt) ended with **all 20 orders `REFUNDED`**, `max_refunded_history_per_order=1`, `max_order_refunded_outbox_per_order=1`, `max_payment_mock_refunds_per_order=1`, `oversell_violations_total=0`):
+
+```bash
+./chaos/kill-consumer.sh
+```
+
+Containerized DLQ inspection / replay tool on the Compose network (inspect verified; **DLQ replay not tried live**):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tools run --rm dlq list
 ```
 
 Incident drill script for Ops Copilot:
@@ -174,6 +188,8 @@ Expected: `"oversell_violations_total": 0` and `"violations": []`.
 
 ## Measured Results (Honest Status)
 
+> **Note:** All saved load test numbers and local throughput measurements below were collected **before** the stuck-order recovery change (`27b4b08`). Recovery is integration-tested and deployed, but has not been triggered live.
+
 - **CI (`ubuntu-latest`, ephemeral Testcontainers / Compose — NOT live Sydney VM numbers):**
   - 50,000 stock events (60% across 20 hot keys): `2,499 eps`, `p50=0.02s`, `p95=0.035s`, `max=0.111s` (run `51563545946`).
   - 2,000 checkouts → `CONFIRMED`: `12,710ms` (`157 ops/s`), `retries_503=0` on `ubuntu-latest` (`51563545946`).
@@ -202,6 +218,6 @@ Expected: `"oversell_violations_total": 0` and `"violations": []`.
 
 | Tool | Role | Notes |
 |---|---|---|
-| **Antigravity** | Code, tests, configs, and documentation | Implemented services, migrations, Redis Lua scripts, Docker/CI/observability configs, unit/integration/chaos tests, k6 scripts, `ARCHITECTURE.md`, `docs/WALKTHROUGH.md`, and `README.md`. All claimed test/CI results were actually executed. |
-| **Claude** | Planning, report review, and deployment guidance | Helped plan phases and spec overrides, review load/incident/CI reports, catch edge cases (lock order, epoch isolation, webhook void/refund, cache recovery), and guide AWS/Caddy deployment steps. |
-| **Project owner (human)** | Architecture decisions, AWS deployment, live testing, and approvals | Provisioned AWS Sydney EC2 + Caddy TLS, managed untracked `.env` secrets, executed live k6 runs and incident drills, verified Ops Copilot and restock bonus live, and approved every phase. |
+| **Antigravity** | Code, tests, configs, and documentation | Implemented services, migrations, Redis Lua scripts, Docker/CI/observability configs, unit/integration/chaos tests, k6 scripts, `ARCHITECTURE.md`, `docs/WALKTHROUGH.md`, and `README.md`. On `2026-12-27`, implemented the review fixes (`76a5df8` waiting-room ghost pruning, `1d6dc4a` consumer exit-on-fatal in production, `d9d2fbf`/`b7e0645` Ops Copilot checkout errors/ranking/DLQ window/AM-PM parsing, `0646f0a` containerized DLQ CLI, `a609b54` Caddy `/health/live` & login docs), merged PR #1 (`27b4b08`: stuck `PAID`/`REFUND_PENDING` order recovery + `chaos/kill-consumer.sh`) via the GitHub plugin after CI passed, and audited docs against code. All claimed test/CI results were actually executed. |
+| **Claude** | Planning, report review, and deployment guidance | Helped plan phases and spec overrides, review load/incident/CI reports, run the `2026-12-27` code review and specify fixes (waiting-room ghosts, consumer crash exit, Copilot fixes, containerized DLQ CLI, stuck `PAID`/`REFUND_PENDING` recovery), catch edge cases (lock order, epoch isolation, webhook void/refund, cache recovery), and guide AWS/Caddy deployment steps. |
+| **Project owner (human)** | Architecture decisions, AWS deployment, live testing, and approvals | Provisioned AWS Sydney EC2 + Caddy TLS, managed untracked `.env` secrets, executed live k6 runs and incident drills, verified Ops Copilot and restock bonus live, installed the GitHub plugin for PR #1, deployed `27b4b08`, and approved every phase. |

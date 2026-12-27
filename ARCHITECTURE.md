@@ -87,8 +87,8 @@ sequenceDiagram
 ```
 
 ### Service Boundaries & Deployment Isolation
-- **7 application services**, **2 replicas** each of `gateway`, `inventory`, and `catalog` (17 long-running containers total including Postgres, Redis, Redpanda, Prometheus, Loki, Alloy, Grafana, and `ops-copilot`).
-- **Private Docker network (`blinkut_net`)**: `docker-compose.prod.yml` uses `ports: !override []` on all internal databases, brokers, app services, Prometheus, Loki, and Alloy. Only loopback ports for Caddy (`3000`, `3002`, `3008`, `3009`) are published.
+- **7 application services**, **2 replicas** each of `gateway`, `inventory`, and `catalog` (17 long-running containers total including Postgres, Redis, Redpanda, Prometheus, Loki, Alloy, Grafana, and `ops-copilot`, plus one-shot `redpanda-init`, `migrate`, and `tools`-profile `seed`/`dlq`).
+- **Private Docker network (`blinkut_net`)**: `docker-compose.prod.yml` uses `ports: !override []` on `postgres`, `redis`, `redpanda`, `inventory-1`, `inventory-2`, `prometheus`, and `loki`, while `checkout`, `payment-mock`, `notification`, `catalog-1`, `catalog-2`, and `alloy` expose no host ports in either Compose file. Only loopback ports for Caddy (`3000`, `3002`, `3008`, `3009`) are published.
 - **No monitoring blast radius**: zero core services depend on observability services; monitoring starts in a separate stage in `scripts/start.mjs`.
 
 ---
@@ -143,10 +143,10 @@ One PostgreSQL `18.7-alpine` instance hosts **5 isolated logical databases**, ea
 | `blinkut:v1:catalog_store_json:<store>` | Pre-serialized JSON string, `30–40 s` jittered | Single-`GET` store response body |
 | `blinkut:v1:catalog_store_ver:<store>` | Monotonic integer counter | Prevents stale Postgres read overwriting newer stock write |
 | `blinkut:v1:rl:user:<userId>` / `blinkut:v1:rl:ip:<ip>` | Hash `{tokens, ts}` | Atomic Lua token-bucket rate limiter |
-| `blinkut:v1:wq:<store>:<product>:{active,queue,seq}` | Sorted sets + seq counter | FIFO waiting room (engaged above `WAITING_ROOM_CAPACITY=600`) |
+| `blinkut:v1:wq:<store>:<product>:{active,queue,queue_seen,seq}` | Sorted sets + seq counter (`15 s` heartbeat TTL on `queue_seen`) | FIFO waiting room (engaged above `WAITING_ROOM_CAPACITY=600`; prunes idle ghost entries) |
 
 ### Redpanda Topics & Event Contracts
-3 partitions per topic, message key = `store_id:product_id` for per-SKU ordering, **17 event JSON Schemas** + `envelope.schema.json` in [docs/events/](docs/events/):
+3 partitions per topic, message key = `store_id:product_id` for per-SKU ordering, **17 event JSON Schemas** + `envelope.schema.json` (18 files total in [docs/events/](docs/events/)):
 
 | Topic | Events | DLQ Topic |
 |---|---|---|
@@ -177,7 +177,8 @@ One PostgreSQL `18.7-alpine` instance hosts **5 isolated logical databases**, ea
    - `order_id = uuidv5(reservation_id)` ensures deterministic order identity across retries.
    - Webhooks verify HMAC-SHA256 over raw bytes (`X-Signature`), enforce a `300 s` timestamp window, compare in constant time, and deduplicate by `event_id`.
    - If payment fails or times out (`60 s`), `checkout` emits `order.cancelled`, `inventory.release.requested`, and `payment.void.requested`; `payment-mock` records a `VOIDED` tombstone if uncharged or refunds once if already charged (and refuses to double-refund if a late success arrives).
-   - **Stuck `PAID` / `REFUND_PENDING` recovery:** `checkout` runs a `FOR UPDATE SKIP LOCKED` recovery sweeper (`ORDER_RECOVERY_AGE_MS=30000`, exponential backoff, max `8` attempts, never touching `updated_at` or `status`) that re-emits `inventory.confirm.requested` or `refund.requested` through the outbox. `inventory` replies with `inventory.already_confirmed` (no stock change, no duplicate `stock.confirmed` sales row) when already `CONFIRMED` for the matching `order_id`, and `payment-mock` re-emits `payment.refunded` with the same `refund_id` (no second refund or metric increment) when already refunded.
+   - **Stuck `PAID` / `REFUND_PENDING` recovery (merged on `main` at `27b4b08`, integration-tested and deployed, NOT triggered live):** `checkout` runs a `FOR UPDATE SKIP LOCKED` recovery sweeper (`ORDER_RECOVERY_AGE_MS=30000`, batch size `10`, exponential backoff `15 s` base capped at `120 s`, max `8` attempts, logs `checkout_order_recovery_exhausted` on the 8th attempt, never touching `updated_at` or `status`) that re-emits `inventory.confirm.requested` or `refund.requested` (reusing the latest `REFUND_PENDING` reason from `order_history`, defaulting to `refund_recovery`) through the outbox. `inventory` replies with `inventory.already_confirmed` (no stock change, no duplicate `stock.confirmed` sales row) when already `CONFIRMED` for the matching `order_id`, and `payment-mock` re-emits `payment.refunded` with the same `refund_id` (no second refund or metric increment) when already refunded.
+   - **DLQ inspection & replay:** Operators inspect/replay via `scripts/dlq.ts` or the containerized `dlq` CLI (`packages/shared/src/cli/dlq.ts`, `tools` profile in `docker-compose.prod.yml`); **DLQ replay has not been tried live**.
 5. **Eventual consistency for reads (target ≤ 2 s):**
    - Catalog applies events in batches (`UNNEST` upsert guarded by `EXCLUDED.version > current.version`). Redelivered duplicates already in `processed_events` still re-run the version-guarded Redis write before committing the Kafka offset.
    - Offset-0 replay truncates `processed_events`, `products_read_model`, and `stock_sales_events` together so all rows and restock counts rebuild accurately.
@@ -192,7 +193,7 @@ One PostgreSQL `18.7-alpine` instance hosts **5 isolated logical databases**, ea
 |---|---|---|
 | Single Postgres instance with 5 logical DBs + isolated roles | Fits 8 GB RAM / 30 GB disk VM cleanly while enforcing service data isolation | Shared CPU/I/O and single point of failure (no multi-AZ HA) |
 | Single Redpanda broker (`RF=1`, `3` partitions/topic) | Low memory (`640M`), Kafka-compatible ordering per `store:product` | Broker outage pauses async flows (writes still commit to outbox) |
-| Asynchronous checkout saga + webhooks | Checkout never holds DB locks across payment network calls | Orders stay `PENDING_PAYMENT` briefly; higher per-order hop count (`47 ops/s` on single local box vs `157 ops/s` on `ubuntu-latest`) |
+| Asynchronous checkout saga + webhooks | Checkout never holds DB locks across payment network calls | Orders stay `PENDING_PAYMENT` briefly; higher per-order hop count (`47 ops/s` on single local box on `5780441` vs `157 ops/s` on `ubuntu-latest`, measured before `27b4b08`) |
 | `catalog` pre-serialized JSON + `≤ 1 s` gateway micro-cache | Eliminated `20 HGET + 21 JSON.parse` per read; hot-store bursts absorb inside gateway | Reads may lag stock up to `~1–2 s`; uniform 500-store load across 2 gateways sees low `1 s` cache hit rate (relies on catalog single-`GET` optimization) |
 | Durable `pending_webhooks` polling (`100 ms`, `max_attempts=10`) | Survives `payment-mock` crashes and `checkout` restarts (`~26 s` retry window) | Adds DB polling overhead and slight delivery jitter |
 | `pino` JSON logging on every HTTP request | Full correlation-ID tracing in Loki + Ops Copilot | Consumes noticeable CPU/disk I/O on a 2-vCPU VM at `500–1,000+ req/s` |

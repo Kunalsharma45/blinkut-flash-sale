@@ -26,7 +26,7 @@ Blinkut fixes all three by making **PostgreSQL the only boss of stock**, separat
      1. Valid login token (`401` if missing/bad).
      2. Is it already marked sold out in Redis? (`409` immediately, even for queued users.)
      3. Rate limits (per user, plus a high per-IP cap so test traffic from one IP is not unfairly blocked).
-     4. Waiting room per store + product — **only kicks in above capacity (`600`)**. Users keep their spot on retry, with no extra headers needed.
+     4. Waiting room per store + product — **only kicks in above capacity (`600`)**. Users keep their spot on retry, with no extra headers needed; idle queued users who stop retrying are pruned after `15 s` (`queue_seen` heartbeat TTL).
      5. `inventory` DB transaction: subtracts from `available`, adds to `held`, saves the reservation, and records a `stock.reserved` event in the **same transaction** (outbox).
    - If not enough stock is left, it returns `409`. Because Postgres checks `available >= qty` atomically, two buyers can **never** grab the last unit.
 
@@ -60,7 +60,9 @@ Blinkut fixes all three by making **PostgreSQL the only boss of stock**, separat
 - **Redpanda (broker) restarts:** Purchases still commit safely to PostgreSQL's `outbox` table. When Redpanda comes back, the outbox relay sends the waiting events and everything catches up.
 - **`inventory` stops:** `catalog` still serves product pages from Redis or its own `catalog_db`.
 - **`checkout` restarts mid-payment:** `payment-mock` retries saved webhooks (`~26 s` retry window with backoff) until `checkout` is back.
-- **Bad message / bug in a consumer:** Retries with backoff, then moves to `<topic>.dlq`. Operators inspect and replay it with `scripts/dlq.ts`.
+- **Stuck `PAID` or `REFUND_PENDING` orders (lost confirm command, `stock.confirmed`, or `payment.refunded`):** A `checkout` recovery sweeper (`ORDER_RECOVERY_AGE_MS=30000`, exponential backoff `15–120 s`, stops after `8` attempts and logs `checkout_order_recovery_exhausted`) re-sends `inventory.confirm.requested` or `refund.requested` through the outbox. `inventory` replies with `inventory.already_confirmed` (no stock change, no double-counted sale in `catalog`) if already confirmed for that order, and `payment-mock` re-emits `payment.refunded` with the same `refund_id` (no second refund). **This recovery is integration-tested and deployed (`27b4b08`), but NOT triggered live.**
+- **Consumer crashes or hangs:** In production, if a consumer stream dies unexpectedly, `IdempotentConsumer` exits with code `1` so Docker restarts it (`1d6dc4a`). In our local kill test (`chaos/kill-consumer.sh`, saved in [kill-consumer-output.txt](../chaos/kill-consumer-output.txt)), **all 20 orders ended `REFUNDED`**, with at most 1 refund per order and `0` oversell violations.
+- **Bad message / bug in a consumer:** Retries with backoff, then moves to `<topic>.dlq`. Operators inspect and replay it with `scripts/dlq.ts` or the containerized `dlq` tool on the Compose network (`--profile tools run --rm dlq ...`). **DLQ replay has not been tried live.**
 - **Corrupted cache or read model:** Offset-0 replay clears `products_read_model`, `processed_events`, and `stock_sales_events`, then rebuilds everything identically from `inventory.events` (infinite retention).
 - **Server reboots:** All 17 long-running containers use `restart: unless-stopped`.
 
@@ -79,8 +81,9 @@ Blinkut fixes all three by making **PostgreSQL the only boss of stock**, separat
 ## Key Numbers & Honest Limits
 
 - **Zero oversell** across every concurrency test, chaos test, and live load run.
-- **Same-region Sydney load tests** (2 vCPU, 8 GB VM, before the browse cache fix):
-  - `hot-product` at `1,000 req/s` target: **`825.2 req/s`**, `p50=7.4 ms`, `p95=275.8 ms`, `0` errors, `500/500` sold (`PASS`).
-  - `browse` at `500 req/s` target: **`441.1 req/s`**, `p50=20.8 ms`, `p95=277.9 ms`, `0` errors (`PASS`).
-  - `browse` at `1,000 req/s` target: capped at **`537.8 req/s`**, `p95=1013.6 ms`, `108` errors (`0.50%`), hitting the `400` VU cap because `catalog` was doing 20 `HGET`s and 21 `JSON.parse` calls on every read. Fixed in commit `5780441` (local desktop benchmark improved `1,338 → 2,356 req/s` catalog-only and `6,385–6,947 req/s` with the `1 s` gateway cache; live Sydney re-test pending).
-- **Main limits:** single VM (single Postgres, single Redpanda broker, no multi-AZ HA), checkout end-to-end throughput depends on hot-row contention (`47 ops/s` local / `157 ops/s` CI), and India → Sydney runs were bounded by `~287–290 ms` cross-continent RTT.
+- **Same-region Sydney load tests** (2 vCPU, 8 GB VM; **all saved load numbers were measured before the order recovery change `27b4b08`**):
+  - `browse` at `500 req/s` target (before browse fix): **`441.1 req/s`**, `p50=20.8 ms`, `p95=277.9 ms`, `0` errors (`PASS`).
+  - `browse` at `1,000 req/s` target (before → after `5780441`): improved from **`537.8 req/s`**, `p95=1013.6 ms`, `108` errors (`0.50%`, hit `400` VU cap) to **`879.4 req/s`**, `p50=16.0 ms`, **`p95=264.8 ms`**, `0` errors (`PASS`). At `2,000 req/s` target after the fix, it reached **`960.2 req/s`**, `p95=1487.2 ms`, `0` errors (`FAIL`, hit `1000` VU cap).
+  - `hot-product` at `1,000 req/s` target: before `5780441` it measured **`825.2 req/s`**, `p50=7.4 ms`, `p95=275.8 ms`, `0` errors, `500/500` sold (`PASS`). After `5780441`, `p95` worsened to **`1329.4 ms`** (`759` waiting-room `429`s, `1000` VU cap) and **`518.0 ms`** on rerun (`0` `429`s, `600` VU cap), both **`FAIL`** on latency. Server oversell audit after the `1,000/s` runs was **`0`**.
+- **Not tested / not tried live:** **`3,000 req/s` is not tested**, **stuck-order recovery (`27b4b08`) is not triggered live**, and **DLQ replay is not tried live**.
+- **Main limits:** single VM (single Postgres, single Redpanda broker, no multi-AZ HA), single-replica `checkout`/`payment-mock`/`notification`, `checkout` calling `inventory-1` directly, checkout end-to-end throughput depends on hot-row contention (`47 ops/s` local on `5780441` / `157 ops/s` CI), and India → Sydney runs were bounded by `~287–290 ms` cross-continent RTT.

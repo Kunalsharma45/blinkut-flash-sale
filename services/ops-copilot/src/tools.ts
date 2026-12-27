@@ -19,7 +19,14 @@ export interface OpsToolDeps {
   fetchImpl?: typeof fetch;
   listDlqImpl?: (
     topic: string,
-  ) => Promise<Array<{ eventId: string | null; eventType: string | null; reason: string | null }>>;
+  ) => Promise<
+    Array<{
+      eventId: string | null;
+      eventType: string | null;
+      reason: string | null;
+      failedAt?: string | null;
+    }>
+  >;
 }
 
 export interface ParsedTimeWindow {
@@ -87,7 +94,7 @@ export function parseTimeInTimezone(
   timezone = 'Asia/Kolkata',
   now: Date = new Date(),
 ): ParsedTimeWindow {
-  const match = /\b(\d{1,2}):(\d{2})\b/.exec(question);
+  const match = /\b(\d{1,2}):(\d{2})(?:\s*(am|pm))?\b/i.exec(question);
   if (!match) {
     const endMs = now.getTime();
     const startMs = endMs - 7 * 60_000;
@@ -101,7 +108,13 @@ export function parseTimeInTimezone(
     };
   }
 
-  const hour = Math.min(23, Math.max(0, Number.parseInt(match[1]!, 10)));
+  let hour = Math.min(23, Math.max(0, Number.parseInt(match[1]!, 10)));
+  const meridiem = match[3]?.toLowerCase();
+  if (meridiem === 'pm' && hour < 12) {
+    hour += 12;
+  } else if (meridiem === 'am' && hour === 12) {
+    hour = 0;
+  }
   const minute = Math.min(59, Math.max(0, Number.parseInt(match[2]!, 10)));
   const offsetMin = KNOWN_OFFSETS_MIN[timezone] ?? 330;
   const { year, month, day } = getDatePartsInTz(now, timezone);
@@ -379,28 +392,50 @@ export async function checkInvariantsTool(deps: OpsToolDeps) {
   }
 }
 
-export async function listDlqTool(deps: OpsToolDeps, args: { topic?: string; limit?: number }) {
+export async function listDlqTool(
+  deps: OpsToolDeps,
+  args: { topic?: string; limit?: number; startMs?: number; endMs?: number },
+) {
   const topics = args.topic ? [args.topic] : [...ALL_DLQ_TOPICS];
   const counts: Record<string, number> = {};
-  const sample: Record<string, Array<{ eventId: string | null; eventType: string | null; reason: string | null }>> = {};
+  const sample: Record<
+    string,
+    Array<{
+      eventId: string | null;
+      eventType: string | null;
+      reason: string | null;
+      failedAt?: string | null;
+    }>
+  > = {};
   const errors: string[] = [];
+  const hasWindow = args.startMs !== undefined && args.endMs !== undefined;
 
   for (const topic of topics) {
     try {
-      const items = deps.listDlqImpl
+      const rawItems = deps.listDlqImpl
         ? await deps.listDlqImpl(topic)
         : (
             await listDlqMessages({
               brokers: deps.kafkaBrokers,
               topic,
-              limit: args.limit ?? 20,
+              limit: hasWindow ? Math.max(args.limit ?? 20, 200) : (args.limit ?? 20),
               idleTimeoutMs: 800,
             })
           ).map((m) => ({
             eventId: m.eventId,
             eventType: m.eventType,
             reason: m.headers['x-dlq-reason'] ?? null,
+            failedAt: m.headers['x-dlq-failed-at'] ?? null,
           }));
+      const items = hasWindow
+        ? rawItems.filter((item) => {
+            if (!item.failedAt) {
+              return false;
+            }
+            const ms = Date.parse(item.failedAt);
+            return Number.isFinite(ms) && ms >= args.startMs! && ms <= args.endMs!;
+          })
+        : rawItems;
       counts[topic] = items.length;
       if (items.length > 0) {
         sample[topic] = items.slice(0, 5);
@@ -547,10 +582,10 @@ export interface ErrorSpikeReport {
 
 export async function explainErrorSpikeTool(
   deps: OpsToolDeps,
-  args: { question: string; timezone?: string; service?: string },
+  args: { question: string; timezone?: string; service?: string; now?: Date },
 ): Promise<ErrorSpikeReport> {
   const tz = args.timezone ?? deps.defaultTimezone;
-  const win = parseTimeInTimezone(args.question, tz);
+  const win = parseTimeInTimezone(args.question, tz, args.now);
   const serviceGuess =
     args.service ??
     (/checkout/i.test(args.question)
@@ -587,7 +622,7 @@ export async function explainErrorSpikeTool(
       problemsOnly: true,
     }),
     checkInvariantsTool(deps),
-    listDlqTool(deps, { limit: 10 }),
+    listDlqTool(deps, { limit: 100, startMs: win.startMs, endMs: win.endMs }),
   ]);
 
   const logLines = problemLogs.lines;
@@ -664,6 +699,25 @@ export async function explainErrorSpikeTool(
       ? 'No HTTP 5xx or 429 errors occurred'
       : `${numbers.http_5xx} HTTP 5xx and ${numbers.http_429} HTTP 429 response(s) occurred`;
 
+  const paymentScore = paymentMetricSignals > 0 ? paymentMetricSignals : (hasPaymentLog ? 1 : 0);
+  const rateLimitScore = numbers.http_429 > 0 ? numbers.http_429 : (hasRateLimitLog ? 1 : 0);
+  const dlqScore = totalDlq > 0 ? totalDlq : (hasDlqLog ? 1 : 0);
+
+  // Pick the strongest non-inventory cause so one stray payment failure never
+  // outranks a larger HTTP 429 or in-window DLQ spike. Ties prefer payment_outage.
+  const rankedSecondary: Array<{ type: IncidentType; score: number }> = [];
+  if (detectedCauses.includes('payment_outage')) {
+    rankedSecondary.push({ type: 'payment_outage', score: paymentScore });
+  }
+  if (detectedCauses.includes('rate_limit')) {
+    rankedSecondary.push({ type: 'rate_limit', score: rateLimitScore });
+  }
+  if (detectedCauses.includes('dlq')) {
+    rankedSecondary.push({ type: 'dlq', score: dlqScore });
+  }
+  rankedSecondary.sort((a, b) => b.score - a.score);
+  const primarySecondary = rankedSecondary[0]?.type;
+
   let incidentType: IncidentType;
   let whatHappened: string;
   let likelyCause: string;
@@ -684,7 +738,7 @@ export async function explainErrorSpikeTool(
     confidence = numbers.http_5xx > 0 ? 'high' : 'medium';
     nextStep =
       'Inspect inventory replica health, DB pool saturation, and latency; confirm the checkout circuit breaker recovers once inventory is back.';
-  } else if (detectedCauses.includes('payment_outage')) {
+  } else if (primarySecondary === 'payment_outage') {
     incidentType = 'payment_outage';
     const parts: string[] = [];
     if (numbers.payment_failed > 0) parts.push(`${numbers.payment_failed} failed charge(s)`);
@@ -705,7 +759,7 @@ export async function explainErrorSpikeTool(
     confidence = paymentMetricSignals > 0 && hasPaymentLog ? 'high' : 'medium';
     nextStep =
       'Check payment-mock runtime config (failureRate/droppedRate/autoWebhooksEnabled), pending_webhooks backlog, and PAYMENT_WEBHOOK_SECRET alignment on checkout.';
-  } else if (detectedCauses.includes('rate_limit')) {
+  } else if (primarySecondary === 'rate_limit') {
     incidentType = 'rate_limit';
     whatHappened = `${httpErrorPhrase} between ${win.label} with ${logLines.length} shedding/rate-limit warning log(s).`;
     likelyCause =
@@ -713,13 +767,13 @@ export async function explainErrorSpikeTool(
     confidence = numbers.http_429 > 0 ? 'high' : 'medium';
     nextStep =
       'Check waiting_room_queue_depth and gateway_rate_limited_total; verify clients honor Retry-After.';
-  } else if (detectedCauses.includes('dlq')) {
+  } else if (primarySecondary === 'dlq') {
     incidentType = 'dlq';
-    whatHappened = `${httpErrorPhrase} between ${win.label}; ${totalDlq} message(s) are in dead-letter queues.`;
+    whatHappened = `${httpErrorPhrase} between ${win.label}; ${totalDlq} message(s) entered dead-letter queues in this window.`;
     likelyCause = `Consumer retries routed ${totalDlq} message(s) to dead-letter queues.`;
     confidence = 'medium';
     nextStep =
-      'Run `pnpm dlq list` to inspect failure reasons, fix the underlying error, and replay affected messages.';
+      'Run `docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile tools run --rm dlq list` to inspect failure reasons, fix the underlying error, and replay affected messages.';
   } else if (detectedCauses.includes('http_errors')) {
     incidentType = 'http_errors';
     whatHappened = `${httpErrorPhrase} between ${win.label}, without matching payment, inventory, or DLQ signatures.`;

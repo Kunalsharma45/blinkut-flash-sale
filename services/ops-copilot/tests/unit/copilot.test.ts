@@ -389,6 +389,86 @@ describe('Phase 5 Ops Copilot, MCP Server & Metrics Hygiene', () => {
     expect(report.incident_type).toBe('rate_limit');
   });
 
+  it('parses 12-hour AM/PM times accurately in Asia/Kolkata', () => {
+    const base = new Date('2026-12-24T11:25:00.000Z');
+    const pm = parseTimeInTimezone('why did checkout errors spike at 8:03 PM?', 'Asia/Kolkata', base);
+    expect(pm.label).toBe('20:01–20:08 Asia/Kolkata');
+    const am = parseTimeInTimezone('check 8:03 AM', 'Asia/Kolkata', base);
+    expect(am.label).toBe('08:01–08:08 Asia/Kolkata');
+    const noon = parseTimeInTimezone('check 12:15 pm', 'Asia/Kolkata', base);
+    expect(noon.label).toBe('12:13–12:20 Asia/Kolkata');
+    const midnight = parseTimeInTimezone('check 12:00 am', 'Asia/Kolkata', base);
+    expect(midnight.label).toBe('23:58–00:05 Asia/Kolkata');
+  });
+
+  it('does not let one stray payment failure outrank 429 or in-window DLQ causes and filters DLQ by time window', async () => {
+    const baseNow = new Date('2026-12-24T14:40:00.000Z');
+    const inWinIso = new Date(Date.UTC(2026, 11, 24, 14, 34, 0)).toISOString(); // 20:04 IST
+    const oldIso = new Date(Date.UTC(2026, 11, 24, 12, 0, 0)).toISOString(); // 17:30 IST (outside window)
+
+    // Case A: 1 stray payment_failed vs 25 HTTP 429s -> rate_limit wins.
+    const rlReport = await explainErrorSpikeTool(
+      {
+        prometheusUrl: 'http://prom:9090',
+        lokiUrl: 'http://loki:3100',
+        inventoryUrl: 'http://inv:3001',
+        internalServiceToken: 'test-token-at-least-16-chars',
+        kafkaBrokers: ['localhost:19092'],
+        defaultTimezone: 'Asia/Kolkata',
+        fetchImpl: makeMockFetch({
+          promByQuery: (q) => {
+            if (q.includes('payment_outcomes_total')) {
+              return [{ metric: { outcome: 'failed' }, value: [1, '1'] }];
+            }
+            if (q.includes('status="429"')) {
+              return [{ metric: { service: 'gateway', route: '/api/checkout', status: '429' }, value: [1, '25'] }];
+            }
+            return [];
+          },
+        }),
+        listDlqImpl: () => Promise.resolve([]),
+      },
+      { question: 'why did checkout errors spike at 8:03 PM?', now: baseNow },
+    );
+    expect(rlReport.numbers.payment_failed).toBe(1);
+    expect(rlReport.numbers.http_429).toBe(25);
+    expect(rlReport.incident_type).toBe('rate_limit');
+
+    // Case B: 1 stray payment_failed vs 4 in-window DLQ messages + 1 old DLQ message -> dlq wins with count=4.
+    const dlqReport = await explainErrorSpikeTool(
+      {
+        prometheusUrl: 'http://prom:9090',
+        lokiUrl: 'http://loki:3100',
+        inventoryUrl: 'http://inv:3001',
+        internalServiceToken: 'test-token-at-least-16-chars',
+        kafkaBrokers: ['localhost:19092'],
+        defaultTimezone: 'Asia/Kolkata',
+        fetchImpl: makeMockFetch({
+          promByQuery: (q) => {
+            if (q.includes('payment_outcomes_total')) {
+              return [{ metric: { outcome: 'failed' }, value: [1, '1'] }];
+            }
+            return [];
+          },
+        }),
+        listDlqImpl: (topic) =>
+          topic === 'checkout.events.dlq'
+            ? Promise.resolve([
+                { eventId: 'old-1', eventType: 'order.created', reason: 'stale', failedAt: oldIso },
+                { eventId: 'e1', eventType: 'order.created', reason: 'boom', failedAt: inWinIso },
+                { eventId: 'e2', eventType: 'order.created', reason: 'boom', failedAt: inWinIso },
+                { eventId: 'e3', eventType: 'order.created', reason: 'boom', failedAt: inWinIso },
+                { eventId: 'e4', eventType: 'order.created', reason: 'boom', failedAt: inWinIso },
+              ])
+            : Promise.resolve([]),
+      },
+      { question: 'why did checkout errors spike at 8:03 PM?', now: baseNow },
+    );
+    expect(dlqReport.numbers.dlq_total).toBe(4);
+    expect(dlqReport.incident_type).toBe('dlq');
+    expect(dlqReport.detected_causes).toContain('payment_outage');
+  });
+
   it('never emits user_id or order_id labels in Prometheus RED metrics', () => {
     const metrics = new ServiceMetrics('checkout', 'checkout-1');
     metrics.recordHttp('/internal/orders/:id', 'GET', 200, 0.042);

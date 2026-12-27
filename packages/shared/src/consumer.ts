@@ -97,6 +97,16 @@ export interface IdempotentConsumerOptions {
     durationSeconds: number;
   }) => void;
   onLag?: (topic: string, lagMessages: number) => void;
+  /**
+   * Called if `consumeLoop` throws or exits unexpectedly while `running === true`.
+   * Overrides the default `exitOnFatal` process exit when supplied.
+   */
+  onFatal?: (err: Error) => void;
+  /**
+   * When true (default in `NODE_ENV=production`), calls `process.exit(1)` if
+   * `consumeLoop` terminates unexpectedly so Docker restarts the container.
+   */
+  exitOnFatal?: boolean;
 }
 
 function headersMapToRecord(headers: Map<string, string>): Record<string, string> {
@@ -684,6 +694,7 @@ export class IdempotentConsumer {
       MessagesBatch<string, string, string, string>
     >,
   ): Promise<void> {
+    let fatalErr: Error | null = null;
     try {
       for await (const batch of stream) {
         if (!this.running) {
@@ -703,10 +714,26 @@ export class IdempotentConsumer {
       }
     } catch (err) {
       if (this.running) {
+        fatalErr = err instanceof Error ? err : new Error(String(err));
         this.options.logger.error(
-          { err: err instanceof Error ? err.message : String(err) },
+          { err: fatalErr.message },
           'consumer_stream_error',
         );
+      }
+    } finally {
+      if (this.running) {
+        const err = fatalErr ?? new Error('consumer stream ended unexpectedly');
+        this.running = false;
+        this.options.logger.fatal(
+          { group_id: this.options.groupId, err: err.message },
+          'consumer_loop_terminated_unexpectedly',
+        );
+        if (this.options.onFatal) {
+          this.options.onFatal(err);
+        } else if (this.options.exitOnFatal ?? process.env['NODE_ENV'] === 'production') {
+          this.options.logger.flush?.();
+          process.exit(1);
+        }
       }
     }
   }

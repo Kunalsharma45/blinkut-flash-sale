@@ -108,7 +108,7 @@ One PostgreSQL `18.7-alpine` instance hosts **5 isolated logical databases**, ea
 ### `checkout_db` (`checkout`)
 | Table | Key Columns & Constraints | Purpose |
 |---|---|---|
-| `orders` | PK `id UUID` (`uuidv5(reservation_id)`), `reservation_id UNIQUE`, `user_id`, `store_id`, `product_id`, `qty`, `status IN (PENDING_PAYMENT, PAID, CONFIRMED, CANCELLED, REFUND_PENDING, REFUNDED)`, `payment_id`, `correlation_id`, `version`, `payment_deadline_at` | Order saga state |
+| `orders` | PK `id UUID` (`uuidv5(reservation_id)`), `reservation_id UNIQUE`, `user_id`, `store_id`, `product_id`, `qty`, `status IN (PENDING_PAYMENT, PAID, CONFIRMED, CANCELLED, REFUND_PENDING, REFUNDED)`, `payment_id`, `correlation_id`, `version`, `payment_deadline_at`, `recovery_attempts`, `next_recovery_at` | Order saga state + recovery backoff scheduling |
 | `order_history` | PK `id BIGSERIAL`, FK `order_id`, `from_status`, `to_status`, `reason`, `correlation_id`, `created_at` | Immutable state transition audit log |
 | `idempotency_keys` | PK `(user_id, key)`, `request_hash`, `response_status`, `response_body JSONB`, FK `order_id` | Request replay / mismatch (`422`) enforcement |
 | `processed_webhooks` | PK `event_id TEXT`, `order_id`, `event_type`, `received_at` | Webhook deduplication |
@@ -146,11 +146,11 @@ One PostgreSQL `18.7-alpine` instance hosts **5 isolated logical databases**, ea
 | `blinkut:v1:wq:<store>:<product>:{active,queue,seq}` | Sorted sets + seq counter | FIFO waiting room (engaged above `WAITING_ROOM_CAPACITY=600`) |
 
 ### Redpanda Topics & Event Contracts
-3 partitions per topic, message key = `store_id:product_id` for per-SKU ordering, **16 event JSON Schemas** + `envelope.schema.json` in [docs/events/](docs/events/):
+3 partitions per topic, message key = `store_id:product_id` for per-SKU ordering, **17 event JSON Schemas** + `envelope.schema.json` in [docs/events/](docs/events/):
 
 | Topic | Events | DLQ Topic |
 |---|---|---|
-| `inventory.events` (`retention.ms=-1`) | `stock.seeded`, `stock.reserved`, `stock.released`, `stock.confirmed`, `inventory.confirm_rejected` | `inventory.events.dlq` |
+| `inventory.events` (`retention.ms=-1`) | `stock.seeded`, `stock.reserved`, `stock.released`, `stock.confirmed`, `inventory.already_confirmed`, `inventory.confirm_rejected` | `inventory.events.dlq` |
 | `inventory.commands` | `inventory.confirm.requested`, `inventory.release.requested` | `inventory.commands.dlq` |
 | `checkout.events` | `order.created`, `order.paid`, `order.confirmed`, `order.cancelled`, `order.refunded` | `checkout.events.dlq` |
 | `payment.commands` | `payment.requested`, `payment.void.requested`, `refund.requested` | `payment.commands.dlq` |
@@ -177,6 +177,7 @@ One PostgreSQL `18.7-alpine` instance hosts **5 isolated logical databases**, ea
    - `order_id = uuidv5(reservation_id)` ensures deterministic order identity across retries.
    - Webhooks verify HMAC-SHA256 over raw bytes (`X-Signature`), enforce a `300 s` timestamp window, compare in constant time, and deduplicate by `event_id`.
    - If payment fails or times out (`60 s`), `checkout` emits `order.cancelled`, `inventory.release.requested`, and `payment.void.requested`; `payment-mock` records a `VOIDED` tombstone if uncharged or refunds once if already charged (and refuses to double-refund if a late success arrives).
+   - **Stuck `PAID` / `REFUND_PENDING` recovery:** `checkout` runs a `FOR UPDATE SKIP LOCKED` recovery sweeper (`ORDER_RECOVERY_AGE_MS=30000`, exponential backoff, max `8` attempts, never touching `updated_at` or `status`) that re-emits `inventory.confirm.requested` or `refund.requested` through the outbox. `inventory` replies with `inventory.already_confirmed` (no stock change, no duplicate `stock.confirmed` sales row) when already `CONFIRMED` for the matching `order_id`, and `payment-mock` re-emits `payment.refunded` with the same `refund_id` (no second refund or metric increment) when already refunded.
 5. **Eventual consistency for reads (target ≤ 2 s):**
    - Catalog applies events in batches (`UNNEST` upsert guarded by `EXCLUDED.version > current.version`). Redelivered duplicates already in `processed_events` still re-run the version-guarded Redis write before committing the Kafka offset.
    - Offset-0 replay truncates `processed_events`, `products_read_model`, and `stock_sales_events` together so all rows and restock counts rebuild accurately.

@@ -564,6 +564,42 @@ export async function createPaymentMockApp(
             );
 
             if (inserted.rowCount === 0) {
+              // Lost payment.refunded recovery: re-emit using the SAME refund_id without
+              // creating a second refund or incrementing payment_outcomes_total again.
+              const existingRes = await client.query<RefundRecord>(
+                `SELECT order_id, refund_id, payment_id, correlation_id, reason, created_at
+                 FROM refunds
+                 WHERE order_id = $1`,
+                [orderId],
+              );
+              const existing = existingRes.rows[0];
+              if (!existing) {
+                return;
+              }
+              const replayEnv = createEventEnvelope({
+                type: 'payment.refunded',
+                correlation_id: existing.correlation_id,
+                causation_id: envelope.event_id,
+                key: envelope.key,
+                aggregate_version: 1,
+                data: {
+                  order_id: orderId,
+                  refund_id: existing.refund_id,
+                  payment_id: existing.payment_id,
+                  store_id: envelope.data['store_id'] ?? null,
+                  product_id: envelope.data['product_id'] ?? null,
+                  reason: existing.reason,
+                },
+              });
+              await insertOutboxEvent(client, TOPICS.PAYMENT_EVENTS, replayEnv);
+              logger.info(
+                {
+                  order_id: orderId,
+                  correlation_id: existing.correlation_id,
+                  refund_id: existing.refund_id,
+                },
+                'payment_mock_refund_reemitted',
+              );
               return;
             }
 

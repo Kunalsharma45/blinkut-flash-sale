@@ -25,6 +25,17 @@ export function dlqTopic(topic: string): string {
 
 export const ALL_DLQ_TOPICS: readonly string[] = ALL_TOPICS.map(dlqTopic);
 
+export const INVENTORY_EVENT_TYPES = [
+  'stock.seeded',
+  'stock.reserved',
+  'stock.released',
+  'stock.confirmed',
+  'inventory.already_confirmed',
+  'inventory.confirm_rejected',
+] as const;
+
+export type InventoryEventType = (typeof INVENTORY_EVENT_TYPES)[number];
+
 export function buildPartitionKey(storeId: string, productId: string): string {
   return `${storeId}:${productId}`;
 }
